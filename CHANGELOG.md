@@ -63,7 +63,8 @@ so nodes don't all have to upgrade at the same time.
 
 - Opt-in onion-only P2P transport with `network.onlynet = ["onion"]` and
   `network.proxy`. Outbound dials use Tor format-zero stream isolation with a
-  unique nonce per dial.
+  unique nonce per dial. The node accepts `--no-clearnet-p2p`, `--socks5`,
+  `--no-dns`, and `--addpeers` as shortcuts for the same network settings.
 - Testnet5 DNS seed `seed.p2pool.testnet5.roose.io`.
 - `/found_blocks` API endpoint listing the bitcoin blocks found by the
   pool. It has a `num` parameter (default 10, at most 100). A new a
