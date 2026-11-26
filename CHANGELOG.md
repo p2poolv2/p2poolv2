@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The default stratum version rolling mask is the BIP 323 mask `1fffffe0`
+  (reverted to the BIP 320 mask `1fffe000` in v0.16.3). BIP 320 offers
+  negotiate down to `1fffe000`. `stratum.version_mask` must be exactly eight
+  hexadecimal digits within `1fffffe0`; operators with a BIP 320-only fleet
+  should set `version_mask = "1fffe000"`.
+- `mining.configure` requires `version-rolling.min-bit-count` for
+  `version-rolling` offers and returns a BIP 310 result for every requested
+  extension. Declined offers (malformed, missing min-bit-count, or empty
+  intersection) report `false` and leave the session mask unchanged;
+  unsupported extensions (`minimum-difficulty`, `subscribe-extranonce` and
+  unknown codes) report `false`.
+
+### Fixed
+- `mining.configure` replies for `version-rolling` now carry the BIP 310
+  intersection of the configured and miner-offered masks (an omitted offer
+  defaults to `ffffffff`) instead of the configured mask, so BIP 320 miners
+  receive `1fffe000` from the `1fffffe0` default.
+- `mining.submit` rejects `version_bits` outside the negotiated mask instead
+  of silently stripping them.
+
 ## [v0.21.0] - 2026-12-21
 
 The release has no store migration and no share chain consensus
