@@ -13,8 +13,11 @@ use std::str::FromStr;
 mod chain;
 pub use chain::{Chain, UnknownChainError};
 
+/// Bits reserved for version rolling by BIP 323 (bits 5 through 28).
+pub const VERSION_ROLLING_BITS: u32 = 0x1fffffe0;
+
 /// Default version mask for BIP 323 version rolling.
-pub const DEFAULT_VERSION_MASK: i32 = 0x1fffe000;
+pub const DEFAULT_VERSION_MASK: u32 = 0x1fffe000;
 
 /// Error type for configuration parsing and validation.
 #[derive(Debug, Clone)]
@@ -138,7 +141,7 @@ pub struct StratumConfig<State = Raw> {
     pub chain: Chain,
     /// The version mask to use for version-rolling
     #[serde(deserialize_with = "deserialize_version_mask")]
-    pub version_mask: i32,
+    pub version_mask: u32,
     /// Test config to ignore difficulty
     pub ignore_difficulty: Option<bool>,
     /// Optional pool signature to include in coinbase
@@ -445,12 +448,23 @@ where
     Chain::from_str(&chain_name).map_err(serde::de::Error::custom)
 }
 
-fn deserialize_version_mask<'de, D>(deserializer: D) -> Result<i32, D::Error>
+fn deserialize_version_mask<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let hex_string: String = serde::Deserialize::deserialize(deserializer)?;
-    i32::from_str_radix(&hex_string, 16).map_err(serde::de::Error::custom)
+    if hex_string.len() != 8 || !hex_string.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom(
+            "version_mask must be exactly 8 hexadecimal digits",
+        ));
+    }
+    let mask = u32::from_str_radix(&hex_string, 16).map_err(serde::de::Error::custom)?;
+    if mask & !VERSION_ROLLING_BITS != 0 {
+        return Err(serde::de::Error::custom(
+            "version_mask must only set BIP 323 version rolling bits (1fffffe0)",
+        ));
+    }
+    Ok(mask)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1938,6 +1952,30 @@ mod tests {
         assert!(parsed.tls_port.is_none());
         assert!(parsed.tls_cert_path.is_none());
         assert!(parsed.tls_key_path.is_none());
+    }
+
+    #[test]
+    fn version_mask_config_requires_eight_hex_digits_within_bip323_bits() {
+        let sample = include_str!("../../config.sample.toml");
+        let load_with_mask = |mask: &str| {
+            let text = sample.replace(
+                "version_mask = \"1fffffe0\"",
+                &format!("version_mask = \"{mask}\""),
+            );
+            let mut file = Builder::new().suffix(".toml").tempfile().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            Config::load(file.path().to_str().unwrap())
+        };
+
+        let ok = load_with_mask("1fffffe0").unwrap();
+        assert_eq!(ok.stratum.version_mask, 0x1fffffe0);
+
+        let bip320 = load_with_mask("1fffe000").unwrap();
+        assert_eq!(bip320.stratum.version_mask, 0x1fffe000);
+
+        assert!(load_with_mask("ffffffff").is_err());
+        assert!(load_with_mask("fffe000").is_err());
+        assert!(load_with_mask("+1ffffe0").is_err());
     }
 }
 

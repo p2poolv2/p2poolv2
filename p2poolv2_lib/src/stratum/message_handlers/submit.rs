@@ -92,16 +92,21 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
     let version_mask = session.version_mask;
 
     // Validate the difficulty of the submitted share
-    let validation_result =
-        match validate_bitcoin_difficulty(&job, &message, &session.enonce1_hex, version_mask) {
-            Ok(result) => result,
-            Err(e) => {
-                debug!("Share validation failed: {}", e);
-                let response = Response::new_error(message.id, StratumErrorCode::OtherUnknown)
-                    .with_message(e.to_string());
-                return Ok(vec![Message::Response(response)]);
-            }
-        };
+    let validation_result = match validate_bitcoin_difficulty(
+        &job,
+        &message,
+        &session.enonce1_hex,
+        version_mask,
+        session.version_rolling_active,
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            debug!("Share validation failed: {}", e);
+            let response = Response::new_error(message.id, StratumErrorCode::OtherUnknown)
+                .with_message(e.to_string());
+            return Ok(vec![Message::Response(response)]);
+        }
+    };
 
     // Compute the block hash once; it is reused for dedup, the pool-target
     // check, and the true-difficulty calculation on this hot path.
@@ -517,6 +522,7 @@ mod handle_submit_tests {
     async fn test_handle_submit_with_version_rolling_meets_difficulty_should_submit() {
         let mut session = Session::<DifficultyAdjuster>::new(1, 1, None, DEFAULT_VERSION_MASK);
         session.subscribed = true;
+        session.version_rolling_active = true;
         let tracker_handle = start_tracker_actor();
 
         let (mock_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
