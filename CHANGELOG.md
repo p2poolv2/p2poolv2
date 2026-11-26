@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The default stratum version rolling mask is the BIP323 mask `1fffffe0`
+  (v0.16.3 had reverted it to the BIP320 mask `1fffe000` because
+  `mining.configure` replies carried the configured mask without
+  intersecting it with the miner's offer; that defect is now fixed, so a
+  BIP320 offer still receives `1fffe000` back).
+
+### Fixed
+- `mining.configure` follows BIP 310: the reply mask is the intersection of
+  the node's configured mask and the miner's offer (an omitted
+  `version-rolling.mask` parameter is taken as an offer of `ffffffff`), and
+  such a request now gets a reply instead of silence. Previously the node
+  replied with its configured mask without intersecting it with the miner's
+  offer, so miners requiring an exact match (e.g. the BMM-100) failed
+  stratum setup.
+- `mining.submit` rejects shares whose `version_bits` fall outside the
+  negotiated mask instead of silently stripping the out-of-mask bits.
+
 ## [v0.20.0] - 2026-12-17
 
 This release adds an optional TLS listener for stratum and reports
