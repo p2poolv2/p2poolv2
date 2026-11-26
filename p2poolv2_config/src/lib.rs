@@ -17,7 +17,7 @@ pub use chain::{Chain, UnknownChainError};
 pub const VERSION_ROLLING_BITS: u32 = 0x1fffffe0;
 
 /// Default version mask for BIP 323 version rolling.
-pub const DEFAULT_VERSION_MASK: u32 = 0x1fffe000;
+pub const DEFAULT_VERSION_MASK: u32 = VERSION_ROLLING_BITS;
 
 /// Error type for configuration parsing and validation.
 #[derive(Debug, Clone)]

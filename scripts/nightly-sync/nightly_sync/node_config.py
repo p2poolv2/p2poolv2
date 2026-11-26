@@ -87,7 +87,7 @@ solo_address = {_string(settings.bootstrap_address)}
 bootstrap_address = {_string(settings.bootstrap_address)}
 zmqpubhashblock = {_string(settings.bitcoin_zmq_hashblock)}
 network = "testnet5"
-version_mask = "1fffe000"
+version_mask = "1fffffe0"
 wait_for_chain_sync = true
 
 [bitcoinrpc]
