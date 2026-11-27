@@ -13,6 +13,7 @@
 
 use crate::node::SwarmSend;
 use crate::node::messages::Message;
+use crate::node::organise_worker::OrganiseSender;
 use crate::node::p2p_message_handlers::handle_response;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
@@ -70,6 +71,7 @@ pub struct ResponseWorker {
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     block_fetcher_handle: BlockFetcherHandle,
     validation_tx: ValidationSender,
+    organise_tx: OrganiseSender,
     block_receiver_handle: BlockReceiverHandle,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
 }
@@ -82,6 +84,7 @@ impl ResponseWorker {
         swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
         block_fetcher_handle: BlockFetcherHandle,
         validation_tx: ValidationSender,
+        organise_tx: OrganiseSender,
         block_receiver_handle: BlockReceiverHandle,
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
     ) -> Self {
@@ -91,6 +94,7 @@ impl ResponseWorker {
             swarm_tx,
             block_fetcher_handle,
             validation_tx,
+            organise_tx,
             block_receiver_handle,
             share_validator,
         }
@@ -106,6 +110,7 @@ impl ResponseWorker {
                 self.swarm_tx.clone(),
                 self.block_fetcher_handle.clone(),
                 self.validation_tx.clone(),
+                self.organise_tx.clone(),
                 self.block_receiver_handle.clone(),
                 self.share_validator.clone(),
             )

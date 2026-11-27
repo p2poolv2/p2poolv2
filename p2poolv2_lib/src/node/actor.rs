@@ -456,6 +456,7 @@ impl NodeActor {
             node.swarm_tx.clone(),
             block_fetcher_tx_for_response,
             validation_tx_for_response,
+            organise_tx.clone(),
             block_receiver_tx_for_response,
             share_validator.clone(),
         );

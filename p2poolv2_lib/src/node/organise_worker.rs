@@ -93,6 +93,12 @@ pub enum OrganiseEvent {
     /// The validation worker detects these failures but does not mutate chain
     /// state, so it reports the verdict here.
     InvalidBlock(BlockHash),
+    /// Header sync changed the candidate chain; catch the confirmed chain up.
+    ///
+    /// A header-only reorg can move the candidate chain onto a branch whose
+    /// blocks are already BlockValid. No block event follows for those blocks,
+    /// so without this the confirmed chain waits for the next unrelated one.
+    CandidateChanged,
 }
 
 /// Sender half of the organise channel.
@@ -254,6 +260,9 @@ impl OrganiseWorker {
                 }
                 OrganiseEvent::InvalidBlock(blockhash) => {
                     self.handle_invalid_block_event(blockhash).await?;
+                }
+                OrganiseEvent::CandidateChanged => {
+                    self.advance_confirmed_and_drain().await?;
                 }
             }
         }
@@ -1693,6 +1702,68 @@ mod tests {
         drop(organise_tx);
 
         assert!(worker.run().await.is_ok());
+    }
+
+    /// A header-only reorg onto a branch that is already BlockValid sends
+    /// CandidateChanged, and that event alone advances the confirmed chain:
+    /// organise_block runs with no block event, and no block is validated,
+    /// marked or promoted again.
+    #[tokio::test]
+    async fn test_candidate_changed_confirms_block_valid_branch_without_block_event() {
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        // The confirmed-block follow-up reads each newly confirmed block
+        // back; this test is not about the share feed, so let it find
+        // nothing and skip.
+        mock_chain_handle
+            .expect_get_confirmed_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_clone()
+            .return_once(MockChainStoreHandle::new);
+        //* The candidate branch is BlockValid up to 12; confirmed is at 10.
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(10)));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(12)));
+        mock_chain_handle
+            .expect_organise_block()
+            .times(1)
+            .returning(|| Ok(Some(12)));
+        mock_chain_handle.expect_mark_block_valid().never();
+        mock_chain_handle.expect_promote_block().never();
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator.expect_validate_with_chain_context().never();
+        let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
+
+        let monitoring_tx = create_monitoring_event_channel();
+        let (notify_tx, mut notify_rx) = create_test_notify_channel();
+        let worker = OrganiseWorker::new(
+            organise_rx,
+            create_validation_channel().0,
+            mock_chain_handle,
+            monitoring_tx,
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            share_validator,
+        );
+
+        organise_tx
+            .send(OrganiseEvent::CandidateChanged)
+            .await
+            .unwrap();
+        drop(organise_tx);
+
+        assert!(worker.run().await.is_ok());
+        //* Confirmed caught up to the candidate tip, so miners get new work.
+        assert!(matches!(notify_rx.try_recv(), Ok(NotifyCmd::NewNotify)));
     }
 
     #[tokio::test]

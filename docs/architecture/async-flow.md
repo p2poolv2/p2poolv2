@@ -93,6 +93,7 @@ Every channel is bounded, and every edge has an explicit policy:
 | Stratum connection -> PplnsShareWorker | 1000 | awaited send (enqueue only) |
 | ValidationWorker -> OrganiseWorker | 512 | awaited send, holding the validation permit |
 | OrganiseWorker -> ValidationWorker (stranded re-drive, startup seed) | 8192 | `try_send`; skip (next arrival re-drives) |
+| ResponseWorker -> OrganiseWorker (`CandidateChanged`) | 512 | `try_send`; drop (a full channel means blocks are being promoted, which runs `organise_block` anyway) |
 | OrganiseWorker (`Share`), actor (`Peer`) -> monitoring broadcast (API `/ws` clients, Electrum tip watcher) | 256 | `broadcast` send, never blocks; a receiver that falls behind gets `Lagged` and skips ahead |
 
 **The cycle rule.** The channel graph must have no cycle of awaited sends.
