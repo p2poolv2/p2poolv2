@@ -9,11 +9,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
     {
       self,
+      advisory-db,
       nixpkgs,
       flake-utils,
       rust-overlay,
@@ -34,8 +39,10 @@
         # Native build inputs: tools needed at build time (pkg-config propagates
         # CFLAGS/LDFLAGS for the libraries below)
         nativeBuildInputs = with pkgs; [
+          cacert
           pkg-config
           rustPlatform.bindgenHook
+          rust
         ];
 
         # Build inputs: shared libraries the workspace links against
@@ -60,6 +67,11 @@
             (nixpkgs.lib.fileset.fileFilter (file: file.hasExt "dat") ./p2poolv2_lib/src/shares/genesis)
             # include api static files
             (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_api/static)
+
+            # include testing files
+            (nixpkgs.lib.fileset.fileFilter (file: file.hasExt "json") ./p2poolv2_tests)
+            (nixpkgs.lib.fileset.fileFilter (file: file.hasExt "txt") ./p2poolv2_tests)
+            (nixpkgs.lib.fileset.fileFilter (file: file.hasExt "yml") ./docker)
           ];
         };
 
@@ -71,13 +83,13 @@
           strictDeps = true;
           buildInputs = buildInputs;
           nativeBuildInputs = nativeBuildInputs;
-          cargoLock = ./Cargo.lock;
+          pname = "p2poolv2";
         };
 
         # First build only dependencies (used as a shared cache by subsequent
         # builds).  Both the workspace and individual packages depend on this
         # so the dependency tree is built once.
-        depsOnly = craneLib.buildDepsOnly (commonArgs // { pname = "p2poolv2-deps"; });
+        depsOnly = craneLib.buildDepsOnly commonArgs;
 
         # Individual binary packages, each depending on the shared deps-only
         # build to avoid rebuilding the dependency tree.
@@ -116,28 +128,63 @@
       in
       {
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = [
-            rust
-            pkgs.cargo-nextest
-            pkgs.pkg-config
-            pkgs.cmake
-            pkgs.rustPlatform.bindgenHook
-            pkgs.just
-
-            # needed for justfile
-            pkgs.cargo-llvm-cov
-            pkgs.cargo-deny
-          ];
+          nativeBuildInputs =
+            with pkgs;
+            [
+              just
+              cargo-llvm-cov
+              cargo-deny
+              cargo-nextest
+            ]
+            ++ nativeBuildInputs;
         };
+
+        checks = {
+          inherit p2poolv2_node p2poolv2_sim;
+
+          p2poolv2-fmt = craneLib.cargoFmt (
+            commonArgs
+            // {
+              inherit src;
+            }
+          );
+
+          p2poolv2-doc = craneLib.cargoDoc (
+            commonArgs
+            // {
+              cargoArtifacts = depsOnly;
+              cargoDocExtraArgs = "--all";
+            }
+          );
+
+          p2poolv2-clippy = craneLib.cargoClippy (
+            commonArgs
+            // {
+              cargoArtifacts = depsOnly;
+              cargoClippyExtraArgs = "--workspace --all-targets --all-features -- -D warnings";
+            }
+          );
+
+          p2poolv2-nextest = craneLib.cargoNextest (
+            commonArgs
+            // {
+              cargoArtifacts = depsOnly;
+            }
+          );
+
+          p2poolv2-deny = craneLib.cargoDeny (commonArgs // { inherit src; });
+
+          p2poolv2-audit = craneLib.cargoAudit (commonArgs // { inherit src advisory-db; });
+
+          p2poolv2-cov = craneLib.cargoLlvmCov (commonArgs // { cargoArtifacts = depsOnly; });
+        };
+
         packages = {
+          inherit p2poolv2_node p2poolv2_sim;
+
           # Default package: the main node binary
           default = p2poolv2_node;
 
-          # Main node binary
-          p2poolv2_node = p2poolv2_node;
-
-          # No-PoW load-test simulation binary
-          p2poolv2_sim = p2poolv2_sim;
         };
 
         apps = {
