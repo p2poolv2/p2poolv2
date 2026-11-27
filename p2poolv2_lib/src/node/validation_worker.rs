@@ -26,6 +26,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::check_pplns_zone;
 use crate::shares::validation::{DefaultShareValidator, FailureKind, ShareValidator};
+use crate::store::block_tx_metadata::Status;
 use crate::utils::cpu::available_cpus;
 use bitcoin::BlockHash;
 use libp2p::request_response::ResponseChannel;
@@ -173,9 +174,11 @@ impl ValidationWorker {
 /// from peers are only broadcast when the chain is current,
 /// suppressing relay of historic blocks during initial sync or catchup.
 ///
-/// Duplicate validation of already-confirmed blocks is handled by
-/// `validate_share_block` which returns Ok immediately for blocks
-/// with `BlockValid` status.
+/// A block read by hash that already has a verdict (`BlockValid` or
+/// `Invalid`) is dropped before validation: it has already been organised
+/// and, if valid, relayed, so emitting it again would only re-run the
+/// organise worker and re-broadcast it to peers, who echo it back.
+/// Locally mined blocks are new by construction and skip this check.
 async fn validate_and_emit(
     block_hash: BlockHash,
     prefetched_block: Option<ShareBlock>,
@@ -184,6 +187,12 @@ async fn validate_and_emit(
     organise_tx: OrganiseSender,
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
 ) {
+    // Is not locally mined and there's already a verdict on it
+    if prefetched_block.is_none() && has_verdict(&block_hash, &chain_store_handle) {
+        debug!("Share block {block_hash} already has a verdict, not emitting it again");
+        return;
+    }
+
     let locally_mined = prefetched_block.is_some();
     let share_block = match prefetched_block {
         Some(block) => block,
@@ -279,6 +288,18 @@ async fn validate_and_emit(
     } else {
         debug!("Skipping broadcast for {block_hash} - chain not current");
     }
+}
+
+/// Whether the organise worker has already decided this block: its stored
+/// status is `BlockValid` or `Invalid`.
+///
+/// A failed metadata read counts as no verdict, so the block goes through
+/// validation as before and any real store problem surfaces there rather
+/// than silently dropping the block.
+fn has_verdict(block_hash: &BlockHash, chain_store_handle: &ChainStoreHandle) -> bool {
+    chain_store_handle
+        .get_block_metadata(block_hash)
+        .is_ok_and(|metadata| matches!(metadata.status, Status::BlockValid | Status::Invalid))
 }
 
 #[cfg(test)]
@@ -668,6 +689,166 @@ mod tests {
             "No OrganiseEvent expected while a dependency is still missing"
         );
         assert!(swarm_rx.recv().await.is_none(), "No SwarmSend expected");
+    }
+
+    /// Build BlockMetadata for a block inside the PPLNS zone that already
+    /// carries `status`.
+    fn decided_metadata(status: Status) -> BlockMetadata {
+        BlockMetadata {
+            expected_height: Some(1),
+            chain_work: Work::from_be_bytes([0u8; 32]),
+            status,
+            chain: ChainMembership::None,
+        }
+    }
+
+    /// A peer re-delivers a block this node has already marked BlockValid. The
+    /// organise worker has processed it and it was relayed once, so validating
+    /// it again would only re-send it to the organise worker and re-broadcast
+    /// it -- the relay loop that stalled hive on 2026-11-26.
+    #[tokio::test]
+    async fn test_block_valid_duplicate_emits_nothing() {
+        let share_block = TestShareBlockBuilder::new().build();
+        let block_hash = share_block.block_hash();
+
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| Ok(decided_metadata(Status::BlockValid)));
+        mock_chain_handle
+            .expect_get_share()
+            .returning(move |_| Some(share_block.clone()));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle.expect_is_current().returning(|| true);
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator
+            .expect_validate_share_block()
+            .returning(|_, _| Ok(()));
+
+        let (organise_tx, mut organise_rx) = organise_worker::create_organise_channel();
+        let (swarm_tx, mut swarm_rx) = mpsc::channel(32);
+
+        validate_and_emit(
+            block_hash,
+            None,
+            Arc::new(mock_validator),
+            mock_chain_handle,
+            organise_tx,
+            swarm_tx,
+        )
+        .await;
+
+        // validate_and_emit has returned and dropped both senders, so recv()
+        // resolves immediately: Some(event) if one was sent, None if not.
+        assert!(
+            organise_rx.recv().await.is_none(),
+            "A BlockValid duplicate must not be sent to the organise worker again"
+        );
+        assert!(
+            swarm_rx.recv().await.is_none(),
+            "A BlockValid duplicate must not be re-broadcast"
+        );
+    }
+
+    /// A peer re-delivers a block this node has already marked Invalid. The
+    /// verdict is final, so nothing is sent to the organise worker or relayed.
+    #[tokio::test]
+    async fn test_invalid_duplicate_emits_nothing() {
+        let share_block = TestShareBlockBuilder::new().build();
+        let block_hash = share_block.block_hash();
+
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| Ok(decided_metadata(Status::Invalid)));
+        mock_chain_handle
+            .expect_get_share()
+            .returning(move |_| Some(share_block.clone()));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle.expect_is_current().returning(|| true);
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator
+            .expect_validate_share_block()
+            .returning(|_, _| Ok(()));
+
+        let (organise_tx, mut organise_rx) = organise_worker::create_organise_channel();
+        let (swarm_tx, mut swarm_rx) = mpsc::channel(32);
+
+        validate_and_emit(
+            block_hash,
+            None,
+            Arc::new(mock_validator),
+            mock_chain_handle,
+            organise_tx,
+            swarm_tx,
+        )
+        .await;
+
+        assert!(
+            organise_rx.recv().await.is_none(),
+            "An Invalid duplicate must not be sent to the organise worker"
+        );
+        assert!(
+            swarm_rx.recv().await.is_none(),
+            "An Invalid duplicate must not be broadcast"
+        );
+    }
+
+    /// A locally mined share arrives in memory and has never been seen before,
+    /// so the verdict check does not apply: it is validated, organised and
+    /// broadcast whatever the stored status says.
+    #[tokio::test]
+    async fn test_locally_mined_block_skips_verdict_check() {
+        let share_block = TestShareBlockBuilder::new().build();
+        let block_hash = share_block.block_hash();
+
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| Ok(decided_metadata(Status::BlockValid)));
+        mock_chain_handle.expect_get_share().never();
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle.expect_is_current().returning(|| true);
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator
+            .expect_validate_share_block()
+            .returning(|_, _| Ok(()));
+
+        let (organise_tx, mut organise_rx) = organise_worker::create_organise_channel();
+        let (swarm_tx, mut swarm_rx) = mpsc::channel(32);
+
+        validate_and_emit(
+            block_hash,
+            Some(share_block),
+            Arc::new(mock_validator),
+            mock_chain_handle,
+            organise_tx,
+            swarm_tx,
+        )
+        .await;
+
+        match organise_rx.recv().await {
+            Some(OrganiseEvent::Block {
+                share_block: received_block,
+                ..
+            }) => assert_eq!(received_block.block_hash(), block_hash),
+            _ => panic!("Expected OrganiseEvent::Block for a locally mined share"),
+        }
+        match swarm_rx.recv().await {
+            Some(SwarmSend::BroadcastBlock(broadcast_block)) => {
+                assert_eq!(broadcast_block.block_hash(), block_hash)
+            }
+            _ => panic!("Expected SwarmSend::BroadcastBlock for a locally mined share"),
+        }
     }
 
     #[tokio::test]

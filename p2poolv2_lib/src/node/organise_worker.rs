@@ -263,6 +263,13 @@ impl OrganiseWorker {
 
     /// Handle a single share block: gate it on its parent, then follow up.
     ///
+    /// A fresh event for a block that is already BlockValid is dropped: it is
+    /// a copy queued while an earlier one was still HeaderValid, and that copy
+    /// has been organised. The check lives here rather than in
+    /// `process_share_block`, which the drain shares, because a block marked
+    /// BlockValid whose promotion then failed is re-buffered and must still be
+    /// retried by the drain.
+    ///
     /// A block that advances (becomes BlockValid or is promoted) drains its
     /// dependents. A buffered block opportunistically tries to advance the
     /// confirmed chain from the candidate chain (which may have reorged). Only
@@ -273,6 +280,14 @@ impl OrganiseWorker {
         share_block: ShareBlock,
         content_validated: bool,
     ) -> Result<(), OrganiseError> {
+        let blockhash = share_block.block_hash();
+        if self
+            .chain_store_handle
+            .has_status(&blockhash, Status::BlockValid)
+        {
+            debug!("Block {blockhash} is already BlockValid, skipping duplicate organise event");
+            return Ok(());
+        }
         match self
             .process_share_block(share_block, content_validated)
             .await?
@@ -1137,6 +1152,10 @@ mod tests {
     async fn test_organise_worker_calls_organise_block() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1203,6 +1222,156 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// A fresh event for a block that is already BlockValid is a copy queued
+    /// while the first one was still HeaderValid; the first copy has since been
+    /// organised. Re-running chain-context validation, mark and promote for it
+    /// is the repeated work that can stall the organise worker in a long queue
+    #[tokio::test]
+    async fn test_fresh_event_for_block_valid_block_does_no_validation_or_promote() {
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_confirmed_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_clone()
+            .return_once(MockChainStoreHandle::new);
+        //* The block itself is already BlockValid.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, status| status == Status::BlockValid);
+        //* Parent on the confirmed chain, so without the check the block would
+        //* pass the parent gate and be validated, marked and promoted again.
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| {
+                Ok(BlockMetadata {
+                    expected_height: Some(1),
+                    chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                    status: Status::BlockValid,
+                    chain: ChainMembership::Confirmed,
+                })
+            });
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle.expect_mark_block_valid().never();
+        mock_chain_handle.expect_promote_block().never();
+        mock_chain_handle.expect_organise_block().never();
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator.expect_validate_with_chain_context().never();
+        mock_validator.expect_validate_share_block().never();
+
+        let monitoring_tx = create_monitoring_event_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let worker = OrganiseWorker::new(
+            organise_rx,
+            create_validation_channel().0,
+            mock_chain_handle,
+            monitoring_tx,
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            Arc::new(mock_validator),
+        );
+
+        let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        organise_tx
+            .send(OrganiseEvent::Block {
+                share_block: share,
+                content_validated: true,
+            })
+            .await
+            .unwrap();
+        drop(organise_tx);
+
+        let result = worker.run().await;
+        assert!(result.is_ok());
+    }
+
+    /// The fresh-event check must not reach the drain path: a block marked
+    /// BlockValid whose promote_block then failed is re-buffered, and the drain
+    /// has to retry its promotion even though it is already BlockValid.
+    #[tokio::test]
+    async fn test_rebuffered_block_valid_block_is_still_promoted_by_drain() {
+        let (_organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_confirmed_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(5)));
+        //* The block is BlockValid from the first attempt's mark.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, status| status == Status::BlockValid);
+        //* Parent confirmed at height 5.
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| {
+                Ok(BlockMetadata {
+                    expected_height: Some(5),
+                    chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                    status: Status::BlockValid,
+                    chain: ChainMembership::Confirmed,
+                })
+            });
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(6)));
+        mock_chain_handle
+            .expect_mark_block_valid()
+            .returning(|_| Ok(()));
+        //* First promote fails transiently, the retry succeeds.
+        let mut promote_attempts = 0;
+        mock_chain_handle
+            .expect_promote_block()
+            .times(2)
+            .returning(move |_| {
+                promote_attempts += 1;
+                if promote_attempts == 1 {
+                    Err(StoreError::Database("transient".to_string()))
+                } else {
+                    Ok(Some(6))
+                }
+            });
+
+        let monitoring_tx = create_monitoring_event_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let mut worker = OrganiseWorker::new(
+            organise_rx,
+            create_validation_channel().0,
+            mock_chain_handle,
+            monitoring_tx,
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+        );
+
+        let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        let outcome = worker.process_share_block(share, true).await.unwrap();
+        assert!(matches!(outcome, ProcessOutcome::NotAdvanced));
+
+        //* Draining the parent height retries the buffered block.
+        worker.drain_pending_blocks(5).await.unwrap();
+        assert!(
+            !worker.pending_blocks.contains_key(&5),
+            "the retried block must leave the buffer once promoted"
+        );
+    }
+
     /// A prune-window block (below the PPLNS zone) must be marked BlockValid so
     /// the promotion gate -- which requires BlockValid down to the prune depth
     /// -- can confirm it. It was ASERT/PoW-validated by the validation worker,
@@ -1211,6 +1380,10 @@ mod tests {
     async fn test_organise_worker_marks_prune_window_block_block_valid() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1293,6 +1466,10 @@ mod tests {
     async fn test_block_not_marked_valid_when_parent_unvalidated() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1370,6 +1547,10 @@ mod tests {
     async fn test_organise_worker_advances_confirmed_after_consensus_invalidation() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1518,6 +1699,10 @@ mod tests {
     async fn test_organise_worker_fatal_on_channel_closed() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1584,6 +1769,10 @@ mod tests {
     async fn test_organise_worker_continues_on_non_fatal_error() {
         let (tx, rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1650,6 +1839,10 @@ mod tests {
     async fn test_organise_worker_sends_new_notify_when_confirmed_catches_up() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1725,6 +1918,10 @@ mod tests {
     async fn test_organise_worker_no_new_notify_when_confirmed_below_candidate() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1799,6 +1996,10 @@ mod tests {
     async fn test_organise_worker_buffers_block_when_parent_above_confirmed_tip() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1866,6 +2067,10 @@ mod tests {
     async fn test_organise_worker_does_not_buffer_when_parent_at_confirmed_tip() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2040,6 +2245,10 @@ mod tests {
     async fn test_confirmed_block_skips_effort_while_syncing() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2123,6 +2332,10 @@ mod tests {
     async fn test_confirmed_bitcoin_block_resets_block_effort() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2208,6 +2421,10 @@ mod tests {
     async fn test_organise_worker_drains_buffered_block_after_promotion() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -3053,6 +3270,10 @@ mod tests {
 
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -3193,6 +3414,10 @@ mod tests {
     async fn test_buffered_follow_up_drains_intermediate_confirmed_heights() {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -3298,6 +3523,10 @@ mod tests {
     async fn test_organise_worker_fatal_on_store_access_validation_error() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* Each event is a first delivery: the block is not BlockValid yet.
+        mock_chain_handle
+            .expect_has_status()
+            .returning(|_, _| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));

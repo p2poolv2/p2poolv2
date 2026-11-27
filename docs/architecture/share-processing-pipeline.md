@@ -53,6 +53,8 @@ The share processing pipeline is designed to:
     |   | - Receives ValidateBlock events          |
     |   | - Spawns capped concurrent tasks         |
     |   |   (semaphore = available CPUs)           |
+    |   | - Peer block already BlockValid or       |
+    |   |   Invalid: dropped, nothing emitted      |
     |   | - validate_share_block():                |
     |   |   returns Ok early if already BlockValid |
     |   |   validates uncles in store              |
@@ -75,9 +77,11 @@ The share processing pipeline is designed to:
 | Two event types:  |       |   SwarmSend::   |
 |                   |       |   Inv/Broadcast |
 | Block(ShareBlock):|       | - Relays inv to |
-|   organise_block  |       |   peers via     |
-|   -> confirmed    |       |   peer knowledge|
-|   promotion       |       +-----------------+
+|   skip if already |       |   peers via     |
+|   BlockValid;     |       |   peer knowledge|
+|   organise_block  |       +-----------------+
+|   -> confirmed    |
+|   promotion       |
 |                   |
 | InvalidBlock(hash)|
 |   mark_invalid,   |
