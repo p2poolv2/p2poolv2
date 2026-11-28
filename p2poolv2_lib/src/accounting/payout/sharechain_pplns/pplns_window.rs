@@ -168,7 +168,9 @@ impl ConfirmedEntries {
         self.entries.push_front(entry);
     }
 
-    /// Add an older entry at the back.
+    /// Add an older entry at the back. Only the benchmark loader and tests
+    /// build the deque from the back.
+    #[cfg(any(test, feature = "test-utils"))]
     fn push_back(&mut self, entry: ConfirmedEntry) {
         self.blockhashes.insert(entry.blockhash);
         self.entries.push_back(entry);
@@ -203,6 +205,7 @@ impl ConfirmedEntries {
     }
 
     /// Reserve room for `additional` more entries.
+    #[cfg(any(test, feature = "test-utils"))]
     fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
         self.blockhashes.reserve(additional);
