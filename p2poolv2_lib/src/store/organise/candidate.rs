@@ -2995,6 +2995,97 @@ mod tests {
         );
     }
 
+    /// After a candidate reorg onto a shorter fork with more work, the fork
+    /// point found from the candidate block at the lower tip lies below the
+    /// confirmed tip, and the stranded fork block is found from just above it
+    /// -- a scan from confirmed tip + 1 finds nothing.
+    #[test]
+    fn test_fork_point_from_lower_tip_finds_stranded_block_on_shorter_fork() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(0xe9695790).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        //* Confirmed chain: genesis, share1, share2, share3.
+        let share1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695791)
+            .build();
+        let share2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share1.block_hash().to_string())
+            .nonce(0xe9695792)
+            .build();
+        let share3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share2.block_hash().to_string())
+            .nonce(0xe9695793)
+            .build();
+        store.push_to_confirmed_chain(&share1).unwrap();
+        store.push_to_confirmed_chain(&share2).unwrap();
+        store.push_to_confirmed_chain(&share3).unwrap();
+
+        //* A fork block on share1 at height 2 with more cumulative work than
+        //* share3, stored with its body but still HeaderValid.
+        let fork_share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share1.block_hash().to_string())
+            .work(4)
+            .nonce(0xe9695794)
+            .build();
+        let parent_metadata = store.get_block_metadata(&share1.block_hash()).unwrap();
+        let mut batch = Store::get_write_batch();
+        store.add_share_block(&fork_share, &mut batch).unwrap();
+        store
+            .set_height_to_blockhash(&fork_share.block_hash(), 2, &mut batch)
+            .unwrap();
+        store
+            .update_block_metadata(
+                &fork_share.block_hash(),
+                &BlockMetadata {
+                    expected_height: Some(2),
+                    chain_work: parent_metadata.chain_work + fork_share.header.get_work(),
+                    status: Status::HeaderValid,
+                    chain: ChainMembership::None,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        store.push_to_candidate_chain(&fork_share).unwrap();
+
+        //* The candidate chain is now the shorter fork; confirmed is unchanged.
+        assert_eq!(store.get_top_candidate_height().unwrap(), 2);
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            fork_share.block_hash()
+        );
+        assert_eq!(store.get_top_confirmed_height().unwrap(), 3);
+
+        //* Walking from the candidate block at the lower tip (height 2) meets
+        //* the confirmed chain at share1, height 1.
+        let lower_tip_candidate = store.get_candidate_at_height(2).unwrap();
+        let branch = store
+            .get_branch_to_chain(&lower_tip_candidate, |hash| store.is_confirmed(hash))
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.front(), Some(&share1.block_hash()));
+
+        //* The stranded fork block is found from above the fork point only.
+        assert_eq!(
+            store
+                .get_candidate_blocks_needing_validation(2, 512)
+                .unwrap(),
+            vec![fork_share.block_hash()]
+        );
+        assert!(
+            store
+                .get_candidate_blocks_needing_validation(4, 512)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn test_needing_validation_returns_stranded_run_ascending() {
         let temp_dir = tempdir().unwrap();

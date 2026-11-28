@@ -287,6 +287,19 @@ witness root bound, it follows from the header. See
 ### OrganiseWorker (`node/organise_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
 - Receives `OrganiseEvent` via bounded mpsc channel (capacity 512)
+- On startup, before the first event, the worker runs `seed_revalidation`
+  and then one `organise_block` pass.
+  - `seed_revalidation` re-drives candidate blocks stored with their bodies
+    but left `HeaderValid` by a restart. The scan starts above the candidate
+    chain's fork point with the confirmed chain, not at confirmed tip + 1:
+    after a reorg onto a fork below the confirmed tip a stranded block can sit
+    at or below the tip, and a shorter fork with more work lies wholly below
+    it. The fork point walk (`find_fork_point_height`) starts from the
+    candidate block at the lower of the two tips, so it ends at once when the
+    candidate chain extends the confirmed tip.
+  - The `organise_block` pass confirms BlockValid candidates left behind by a
+    restart between `mark_block_valid` and `promote_block`: validation and
+    organise both skip BlockValid blocks, so no later event would retry them.
 - Matches on event type:
   - `Block(share_block)`: gated on its parent's validation state before any
     chain-context validation runs (see "Parent-gated block processing" under
