@@ -237,6 +237,20 @@ outside the worker, by the direct `organise_header` calls described above.
 ### EmissionWorker (`node/emission_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
 - Receives `Emission` from stratum server via `EmissionReceiver`
+- Drops a found share that can never be an uncle: its parent is more than
+  `MAX_UNCLES_DEPTH` below the mining base
+  (`ChainStoreHandle::is_beyond_uncle_depth_of_mining_base`). A block built on
+  base B can reference a share as an uncle only if the share's parent is at
+  most `MAX_UNCLES_DEPTH` below B (`validate_uncle_positions`; `find_uncles`
+  selects from the same depth), so such a share would only be stored,
+  validated and relayed to become an orphan. A stuck miner replaying an old
+  job (the testnet5 4664 flood) produces exactly these. Stratum is unaware of
+  the rule: it has already submitted any bitcoin block the share carries and
+  credited the miner. Measured against the mining base, not the candidate tip,
+  so fresh work is never dropped while a body-withholding chain leads the
+  candidate chain. A failed read keeps the share. A stale share that is also
+  a bitcoin block (its header meets its own bitcoin target) is always stored,
+  so every bitcoin block the pool finds stays on record in the share chain.
 - Calls `handle_stratum_share()` which builds the share, stores it, and
   organises its header onto the candidate chain
 - On success: sends

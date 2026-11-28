@@ -30,6 +30,16 @@ impl PoolMetrics {
         output.push_str(&format!("shares_rejected_total {}\n", self.rejected_total));
         output.push('\n');
 
+        output.push_str(
+            "# HELP stale_shares_dropped_total Found shares dropped because no future block can reference them as uncles\n",
+        );
+        output.push_str("# TYPE stale_shares_dropped_total counter\n");
+        output.push_str(&format!(
+            "stale_shares_dropped_total {}\n",
+            self.stale_shares_dropped_total
+        ));
+        output.push('\n');
+
         output.push_str("# HELP best_share Highest difficulty share\n");
         output.push_str("# TYPE best_share gauge\n");
         output.push_str(&format!("best_share {}\n", self.best_share));
@@ -227,6 +237,7 @@ mod tests {
             pool_difficulty: 1000,
             start_time: 1234567890,
             lastupdate: Some(1234567900),
+            stale_shares_dropped_total: 3,
             ..Default::default()
         };
 
@@ -236,6 +247,8 @@ mod tests {
         assert!(exposition.contains(&format!("shares_accepted_total {}", 100)));
         assert!(exposition.contains(&format!("accepted_difficulty_total {}", 1)));
         assert!(exposition.contains("shares_rejected_total 5"));
+        assert!(exposition.contains("stale_shares_dropped_total 3"));
+        assert!(exposition.contains("# TYPE stale_shares_dropped_total counter"));
         assert!(exposition.contains("best_share 500"));
         assert!(exposition.contains("best_share_ever 500"));
         assert!(exposition.contains("difficulty 1000"));

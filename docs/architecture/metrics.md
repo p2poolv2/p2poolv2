@@ -70,6 +70,7 @@ series count bounded:
 | `shares_accepted_total` | counter | actor | Accepted share count |
 | `accepted_difficulty_total` | counter | actor | Sum of accepted share difficulty |
 | `shares_rejected_total` | counter | actor | Rejected share count |
+| `stale_shares_dropped_total` | counter | actor (emission worker) | Found shares dropped before reaching the share chain (see below) |
 | `best_share` / `best_share_ever` | gauge | actor | Highest true difficulty (session / all-time) |
 | `pool_difficulty` | gauge | actor | Current pool difficulty |
 | `start_time_seconds` / `last_update_seconds` | gauge | actor | Unix timestamps |
@@ -77,6 +78,20 @@ series count bounded:
 | `worker_shares_valid_total{btcaddress,workername}` | counter | actor | Per-worker valid shares |
 | `worker_best_share*{btcaddress,workername}` | gauge | actor | Per-worker best difficulty |
 | `worker_last_share_at{btcaddress,workername}` | gauge | actor | Per-worker last submission timestamp |
+
+`stale_shares_dropped_total` counts found shares the emission worker drops
+because no future block can reference them as uncles: the share's parent is
+more than `MAX_UNCLES_DEPTH` below the mining base
+(`ChainStoreHandle::is_beyond_uncle_depth_of_mining_base`). Stratum has already
+accepted, credited and (if it was a bitcoin block) submitted these shares; a
+stale share that is a bitcoin block is stored and not counted. Runtime-only,
+reset on restart. A steady rise means a miner is working on an old job, as in
+the testnet5 height 4664 flood; restart that miner.
+
+**Grafana:** *Stale shares dropped* on the private node dashboard, plotting
+`increase(stale_shares_dropped_total[5m])` next to *Rejection Rate*. Zero is
+normal; an occasional drop is a share that lost a race; a sustained non-zero
+rate is a stuck miner.
 
 ### Coinbase reward distribution (existing) -- pool item #3
 

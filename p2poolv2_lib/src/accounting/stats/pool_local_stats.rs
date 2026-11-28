@@ -253,6 +253,7 @@ mod tests {
             users: HashMap::with_capacity(100),
             pool_difficulty: 500000,
             work_since_last_block: 0.0,
+            stale_shares_dropped_total: 0,
         };
 
         // Save stats
@@ -299,6 +300,7 @@ mod tests {
             users: HashMap::with_capacity(100),
             pool_difficulty: 500000,
             work_since_last_block: 0.0,
+            stale_shares_dropped_total: 0,
         };
 
         // Save should fail because directory doesn't exist
