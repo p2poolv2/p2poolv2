@@ -7,7 +7,7 @@ pub mod senders;
 
 use crate::node::SwarmSend;
 use crate::node::messages::{GetData, Message};
-use crate::node::organise_worker::OrganiseSender;
+use crate::node::organise_worker::CandidateChangedSignal;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
 use crate::node::request_response_handler::block_fetcher::{BlockFetcherEvent, BlockFetcherHandle};
 use crate::node::validation_worker::ValidationSender;
@@ -166,7 +166,7 @@ pub async fn handle_response<C: Send + Sync>(
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
     block_fetcher_handle: BlockFetcherHandle,
     validation_tx: ValidationSender,
-    organise_tx: OrganiseSender,
+    candidate_changed_signal: CandidateChangedSignal,
     block_receiver_handle: BlockReceiverHandle,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -178,7 +178,7 @@ pub async fn handle_response<C: Send + Sync>(
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &organise_tx,
+            &candidate_changed_signal,
             share_validator.as_ref(),
         )
         .await
@@ -227,7 +227,7 @@ mod tests {
     use super::*;
     use crate::node::SwarmSend;
     use crate::node::messages::{GetShareHeaders, InventoryMessage};
-    use crate::node::organise_worker::create_organise_channel;
+    use crate::node::organise_worker::create_candidate_changed_signal;
     use crate::node::p2p_message_handlers::receivers::block_receiver::create_block_receiver_channel;
     use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
     use crate::node::request_response_handler::block_fetcher::create_block_fetcher_channel;
@@ -892,7 +892,7 @@ mod tests {
             swarm_tx,
             block_fetcher_handle,
             validation_tx,
-            create_organise_channel().0,
+            create_candidate_changed_signal(),
             block_receiver_handle,
             Arc::new(mock_validator),
         )
@@ -919,7 +919,7 @@ mod tests {
             swarm_tx,
             block_fetcher_handle,
             validation_tx,
-            create_organise_channel().0,
+            create_candidate_changed_signal(),
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
         )
@@ -959,7 +959,7 @@ mod tests {
             swarm_tx,
             block_fetcher_handle,
             validation_tx,
-            create_organise_channel().0,
+            create_candidate_changed_signal(),
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
         )
@@ -982,7 +982,7 @@ mod tests {
             swarm_tx,
             block_fetcher_handle,
             validation_tx,
-            create_organise_channel().0,
+            create_candidate_changed_signal(),
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
         )

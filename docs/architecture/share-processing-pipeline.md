@@ -74,8 +74,8 @@ The share processing pipeline is designed to:
 | OrganiseWorker    |       |   NodeActor     |
 | (tokio task)      |       |                 |
 |                   |       | - Receives      |
-| Three event types:|       |   SwarmSend::   |
-|                   |       |   Inv/Broadcast |
+| Two event types,  |       |   SwarmSend::   |
+| and one signal:   |       |   Inv/Broadcast |
 | Block(ShareBlock):|       | - Relays inv to |
 |   skip if already |       |   peers via     |
 |   BlockValid;     |       |   peer knowledge|
@@ -89,7 +89,8 @@ The share processing pipeline is designed to:
 |   confirmed chain |
 |   up              |
 |                   |
-| CandidateChanged: |
+| Candidate changed |
+| signal (Notify):  |
 |   organise_block  |
 |   after header    |
 |   sync moved the  |
@@ -147,9 +148,9 @@ Routing headers through the worker would buy nothing. It would not change
 ordering, and it would not unblock anything in `pending_blocks` -- those blocks
 wait on a parent reaching `BlockValid`, which no arriving header supplies.
 
-Header sync does tell the worker when a batch changed the candidate chain, with
-one `OrganiseEvent::CandidateChanged` per batch (below). The headers themselves
-are already organised by then.
+Header sync does tell the worker when a batch changed the candidate chain, by
+raising the candidate changed signal once per batch (below). The headers
+themselves are already organised by then.
 
 ### Retrying a block that failed without a verdict
 
@@ -201,15 +202,21 @@ back (`PAYOUT_DEPTH`) while bodies are retained for two (`PRUNE_DEPTH`).
   `HeaderValid`, it stops `contiguous_candidates_with_block_data` at its height
   and confirmation stalls there, with nothing to re-fetch or re-queue it.
 
-### OrganiseEvent::CandidateChanged
+### Candidate changed signal (`CandidateChangedSignal`)
 - **Purpose**: Confirm a candidate branch whose blocks are already `BlockValid`
-- **Sent by**: `handle_share_headers`, once per batch in which any
+- **Raised by**: `handle_share_headers`, once per batch in which any
   `organise_header` call changed the candidate chain, including a batch cut
-  short by a rejected header. `try_send`: the ResponseWorker never blocks on
-  the organise channel, and a full channel means blocks are being promoted,
-  which runs `organise_block` anyway.
-- **Behavior**: `organise_block`, then drain the blocks buffered at each newly
-  confirmed height (the same follow-up as a buffered block)
+  short by a rejected header.
+- **Not an organise channel event**: it is a shared `tokio::sync::Notify`.
+  `notify_one` never blocks the ResponseWorker, and a signal raised while the
+  worker is busy is kept as one stored permit, so it is never lost and repeated
+  changes collapse into one pass. An event sent with `try_send` could be dropped
+  on a full channel, and a full channel can hold only events that never run
+  `organise_block`: duplicates of `BlockValid` blocks are skipped first.
+- **Behavior**: the worker waits on the signal and the channel together, taking
+  a pending signal first (it holds one permit, so it cannot starve the
+  channel). It runs `organise_block`, then drains the blocks buffered at each
+  newly confirmed height (the same follow-up as a buffered block)
 - **Why**: a header-only reorg can move the candidate chain back onto a fork
   this node validated earlier. Its blocks are `BlockValid`, so no block event
   follows for them (peer duplicates are dropped before validation), and the
@@ -222,7 +229,7 @@ back (`PAYOUT_DEPTH`) while bodies are retained for two (`PRUNE_DEPTH`).
   RocksDB, then extends or reorgs the confirmed chain if conditions are met.
 - **Does NOT**: Modify the candidate chain
 
-All three events concern the confirmed chain only. The candidate chain is maintained
+The events and the signal all concern the confirmed chain only. The candidate chain is maintained
 outside the worker, by the direct `organise_header` calls described above.
 
 ## Key Components
@@ -306,8 +313,9 @@ witness root bound, it follows from the header. See
     Organisation Logic)
   - `InvalidBlock(blockhash)`: marks the block `Invalid` and advances the
     confirmed chain; no validation or promotion runs for it
-  - `CandidateChanged`: runs `organise_block` and drains the newly confirmed
-    heights; no block is validated or promoted for it
+- Also waits on the candidate changed signal (taken before channel events):
+  runs `organise_block` and drains the newly confirmed heights; no block is
+  validated or promoted for it
 - Error handling reacts to the validation failure kind (`FailureKind`):
   - `Consensus` (a rule broken with all data present): mark the block `Invalid`
     and continue; confirmation can then advance onto a valid sibling.

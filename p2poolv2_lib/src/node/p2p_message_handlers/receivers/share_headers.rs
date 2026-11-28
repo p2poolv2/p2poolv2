@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::node::messages::{GetShareHeaders, ShareHeaderBatch};
-use crate::node::organise_worker::{OrganiseEvent, OrganiseSender};
+use crate::node::organise_worker::CandidateChangedSignal;
 use crate::node::p2p_message_handlers::MAX_HEADERS_IN_RESPONSE;
 use crate::node::p2p_message_handlers::senders::send_getheaders;
 use crate::node::request_response_handler::block_fetcher::{BlockFetcherEvent, BlockFetcherHandle};
@@ -175,10 +175,11 @@ impl From<crate::shares::validation::ValidationError> for HeaderSyncError {
 ///     already organised, so the check sees them.
 ///   - Store validated headers via organise_header (persists metadata for later
 ///     validate_with_pool_difficulty in validate_share_block)
-///   - If any header changed the candidate chain, send one
-///     `OrganiseEvent::CandidateChanged` so the organise worker confirms a
-///     branch whose blocks are already BlockValid. Sent even when a later
-///     header in the batch fails, since the earlier ones stay organised.
+///   - If any header changed the candidate chain, raise the candidate changed
+///     signal so the organise worker confirms a branch whose blocks are
+///     already BlockValid. Raised even when a later header in the batch fails,
+///     since the earlier ones stay organised. Raising it never blocks and is
+///     never lost (`CandidateChangedSignal`).
 ///
 /// Then either request more headers or trigger block fetch.
 #[allow(clippy::too_many_arguments)] // handler entry point: each parameter is a distinct collaborator, a params struct would only move the list
@@ -188,7 +189,7 @@ pub async fn handle_share_headers<C: Send + Sync>(
     chain_store_handle: ChainStoreHandle,
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
     block_fetcher_handle: BlockFetcherHandle,
-    organise_tx: &OrganiseSender,
+    candidate_changed_signal: &CandidateChangedSignal,
     share_validator: &(dyn ShareValidator + Send + Sync),
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let share_headers = header_batch.headers();
@@ -245,12 +246,12 @@ pub async fn handle_share_headers<C: Send + Sync>(
     match organise_headers(peer_id, share_headers, &chain_store_handle, share_validator).await {
         Ok(candidate_changed) => {
             if candidate_changed {
-                notify_candidate_changed(organise_tx);
+                candidate_changed_signal.notify_one();
             }
         }
         Err(stopped) => {
             if stopped.candidate_changed {
-                notify_candidate_changed(organise_tx);
+                candidate_changed_signal.notify_one();
             }
             return Err(stopped.source);
         }
@@ -314,18 +315,6 @@ async fn organise_headers(
         }
     }
     Ok(candidate_changed)
-}
-
-/// Tell the organise worker the candidate chain changed.
-///
-/// Uses `try_send`: this runs on the response worker, which must not block on
-/// the organise channel. A full channel only happens while blocks are flowing,
-/// and promoting those runs `organise_block` anyway, so a dropped event delays
-/// confirmation at most until the next block is organised.
-fn notify_candidate_changed(organise_tx: &OrganiseSender) {
-    if let Err(send_error) = organise_tx.try_send(OrganiseEvent::CandidateChanged) {
-        debug!("Candidate change not sent to organise worker: {send_error}");
-    }
 }
 
 /// Validate the received header batch as a connected DAG.
@@ -666,7 +655,7 @@ mod tests {
     use super::*;
     use crate::node::SwarmSend;
     use crate::node::messages::Message;
-    use crate::node::organise_worker::create_organise_channel;
+    use crate::node::organise_worker::create_candidate_changed_signal;
     use crate::node::request_response_handler::block_fetcher;
     #[mockall_double::double]
     use crate::shares::chain::chain_store_handle::ChainStoreHandle;
@@ -674,6 +663,7 @@ mod tests {
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
     use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
     use crate::test_utils::{TestShareBlockBuilder, share_header_batch_with_empty_branches};
+    use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
 
     /// Build a single test header with bits set to MAX_POOL_TARGET so it
@@ -779,7 +769,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -788,11 +778,12 @@ mod tests {
         assert!(swarm_rx.try_recv().is_err());
     }
 
-    /// A batch whose headers change the candidate chain sends one
-    /// CandidateChanged for the whole batch, not one per header, so the
-    /// organise worker can confirm a branch that is already BlockValid.
+    /// A batch whose headers change the candidate chain raises the candidate
+    /// changed signal once, so the organise worker can confirm a branch that
+    /// is already BlockValid. The signal holds one permit, so changes from
+    /// several batches before the worker looks collapse into one pass.
     #[tokio::test]
-    async fn test_header_batch_changing_candidate_sends_one_candidate_changed() {
+    async fn test_header_batch_changing_candidate_raises_signal_once() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
         //* Both headers extend the candidate chain.
@@ -814,7 +805,7 @@ mod tests {
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
         let (block_fetcher_handle, _block_fetcher_rx) =
             block_fetcher::create_block_fetcher_channel();
-        let (organise_tx, mut organise_rx) = create_organise_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
 
         let mut mock_validator = MockDefaultShareValidator::default();
         setup_minimum_difficulty_mock(&mut mock_validator);
@@ -836,25 +827,35 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &organise_tx,
+            &candidate_changed_signal,
             &mock_validator,
         )
         .await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
-        assert!(matches!(
-            organise_rx.try_recv(),
-            Ok(OrganiseEvent::CandidateChanged)
-        ));
         assert!(
-            organise_rx.try_recv().is_err(),
-            "one event per batch, not per header"
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                candidate_changed_signal.notified()
+            )
+            .await
+            .is_ok(),
+            "the batch changed the candidate chain"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                candidate_changed_signal.notified()
+            )
+            .await
+            .is_err(),
+            "one stored permit, however many headers changed the candidate chain"
         );
     }
 
-    /// A batch that leaves the candidate chain unchanged sends no event.
+    /// A batch that leaves the candidate chain unchanged raises no signal.
     #[tokio::test]
-    async fn test_header_batch_without_candidate_change_sends_no_event() {
+    async fn test_header_batch_without_candidate_change_raises_no_signal() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
@@ -874,7 +875,7 @@ mod tests {
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
         let (block_fetcher_handle, _block_fetcher_rx) =
             block_fetcher::create_block_fetcher_channel();
-        let (organise_tx, mut organise_rx) = create_organise_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
 
         let mut mock_validator = MockDefaultShareValidator::default();
         setup_minimum_difficulty_mock(&mut mock_validator);
@@ -888,68 +889,20 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &organise_tx,
+            &candidate_changed_signal,
             &mock_validator,
         )
         .await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
-        assert!(organise_rx.try_recv().is_err());
-    }
-
-    /// A full organise channel does not block the response worker: the
-    /// handler finishes and the queued event is left as it was.
-    #[tokio::test]
-    async fn test_candidate_changed_with_full_organise_channel_does_not_block() {
-        let peer_id = libp2p::PeerId::random();
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(Some(1)));
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
-        chain_store_handle
-            .expect_find_fork_point_height()
-            .returning(|_| Ok(Some(0)));
-        chain_store_handle
-            .expect_get_candidate_blocks_missing_data()
-            .returning(|_| Ok(Vec::new()));
-        setup_chain_validation_mocks(&mut chain_store_handle);
-
-        let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
-        let (block_fetcher_handle, _block_fetcher_rx) =
-            block_fetcher::create_block_fetcher_channel();
-        //* A one-slot channel, already full.
-        let (organise_tx, mut organise_rx) = mpsc::channel::<OrganiseEvent>(1);
-        organise_tx
-            .try_send(OrganiseEvent::InvalidBlock(BlockHash::all_zeros()))
-            .unwrap();
-
-        let mut mock_validator = MockDefaultShareValidator::default();
-        setup_minimum_difficulty_mock(&mut mock_validator);
-        mock_validator
-            .expect_validate_uncles()
-            .returning(|_, _| Ok(()));
-
-        let result = handle_share_headers(
-            peer_id,
-            share_header_batch_with_empty_branches(vec![build_valid_test_header()]),
-            chain_store_handle,
-            swarm_tx,
-            block_fetcher_handle,
-            &organise_tx,
-            &mock_validator,
-        )
-        .await;
-        assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
-
-        //* Only the event that was already queued is there.
-        assert!(matches!(
-            organise_rx.try_recv(),
-            Ok(OrganiseEvent::InvalidBlock(_))
-        ));
-        assert!(organise_rx.try_recv().is_err());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                candidate_changed_signal.notified()
+            )
+            .await
+            .is_err()
+        );
     }
 
     /// When a later header in the batch is rejected, the candidate change made
@@ -971,7 +924,7 @@ mod tests {
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
         let (block_fetcher_handle, _block_fetcher_rx) =
             block_fetcher::create_block_fetcher_channel();
-        let (organise_tx, mut organise_rx) = create_organise_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
 
         let first = build_valid_test_header();
         let mut second = TestShareBlockBuilder::new()
@@ -1001,16 +954,20 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &organise_tx,
+            &candidate_changed_signal,
             &mock_validator,
         )
         .await;
         assert!(result.is_err());
 
-        assert!(matches!(
-            organise_rx.try_recv(),
-            Ok(OrganiseEvent::CandidateChanged)
-        ));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                candidate_changed_signal.notified()
+            )
+            .await
+            .is_ok()
+        );
     }
 
     /// A header whose coinbase proof fails rejects the batch before anything
@@ -1048,7 +1005,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1099,7 +1056,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1144,7 +1101,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1178,7 +1135,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1230,7 +1187,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1301,7 +1258,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -1349,7 +1306,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -2096,7 +2053,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;
@@ -2139,7 +2096,7 @@ mod tests {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
-            &create_organise_channel().0,
+            &create_candidate_changed_signal(),
             &mock_validator,
         )
         .await;

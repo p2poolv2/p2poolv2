@@ -36,8 +36,8 @@ use bitcoin::BlockHash;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// Channel capacity for shares pending organisation.
@@ -93,11 +93,37 @@ pub enum OrganiseEvent {
     /// The validation worker detects these failures but does not mutate chain
     /// state, so it reports the verdict here.
     InvalidBlock(BlockHash),
-    /// Header sync changed the candidate chain; catch the confirmed chain up.
-    ///
-    /// A header-only reorg can move the candidate chain onto a branch whose
-    /// blocks are already BlockValid. No block event follows for those blocks,
-    /// so without this the confirmed chain waits for the next unrelated one.
+}
+
+/// Signal from header sync that the candidate chain changed.
+///
+/// A header-only reorg can move the candidate chain onto a branch whose blocks
+/// are already BlockValid. No block event follows for those blocks, so the
+/// organise worker must catch the confirmed chain up when told.
+///
+/// A `Notify` rather than an event on the organise channel: `notify_one`
+/// never blocks the response worker that calls it, and a signal sent while
+/// the worker is busy is kept as one stored permit, so it is never lost and
+/// repeated changes collapse into one confirmation pass. An event could be
+/// dropped by `try_send` on a full channel, and a full channel can hold only
+/// events that never run `organise_block` (duplicates of BlockValid blocks).
+pub type CandidateChangedSignal = Arc<Notify>;
+
+/// Create the candidate changed signal shared by header sync and the organise
+/// worker.
+pub fn create_candidate_changed_signal() -> CandidateChangedSignal {
+    Arc::new(Notify::new())
+}
+
+/// What woke the organise worker.
+///
+/// one value is alive at a time and Event is the common case, so
+/// boxing it would only add an allocation per event
+#[allow(clippy::large_enum_variant)]
+enum OrganiseWakeup {
+    /// An event from the organise channel.
+    Event(OrganiseEvent),
+    /// Header sync changed the candidate chain.
     CandidateChanged,
 }
 
@@ -156,6 +182,9 @@ pub struct OrganiseWorker {
     pplns_window: Arc<RwLock<PplnsWindow>>,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
     metrics: MetricsHandle,
+    /// Set by header sync when the candidate chain changes; see
+    /// `CandidateChangedSignal`.
+    candidate_changed: CandidateChangedSignal,
     /// Blocks deferred because their parent is not yet validated, keyed by the
     /// parent's expected height. Multiple blocks may share the same parent
     /// height during forks or rapid sync. Drained when the parent becomes
@@ -220,6 +249,7 @@ impl OrganiseWorker {
         metrics: MetricsHandle,
         pplns_window: Arc<RwLock<PplnsWindow>>,
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
+        candidate_changed: CandidateChangedSignal,
     ) -> Self {
         Self {
             organise_rx,
@@ -230,6 +260,7 @@ impl OrganiseWorker {
             pplns_window,
             share_validator,
             metrics,
+            candidate_changed,
             pending_blocks: BTreeMap::new(),
         }
     }
@@ -241,6 +272,9 @@ impl OrganiseWorker {
     /// `promote_block` leaves a BlockValid candidate unconfirmed, and nothing
     /// else retries it, as validation and organise both skip BlockValid
     /// blocks.
+    ///
+    /// After that it handles organise channel events and candidate changed
+    /// signals as they come (`next_wakeup`).
     ///
     /// Returns `Ok(())` on clean shutdown (channel closed).
     /// Returns `Err(OrganiseError)` on fatal failure (store writer dead).
@@ -258,25 +292,39 @@ impl OrganiseWorker {
         // Confirm BlockValid candidates whose promotion a restart cut short.
         self.advance_confirmed_and_drain().await?;
 
-        while let Some(event) = self.organise_rx.recv().await {
-            match event {
-                OrganiseEvent::Block {
+        while let Some(wakeup) = self.next_wakeup().await {
+            match wakeup {
+                OrganiseWakeup::Event(OrganiseEvent::Block {
                     share_block,
                     content_validated,
-                } => {
+                }) => {
                     self.handle_organise_block_event(share_block, content_validated)
                         .await?;
                 }
-                OrganiseEvent::InvalidBlock(blockhash) => {
+                OrganiseWakeup::Event(OrganiseEvent::InvalidBlock(blockhash)) => {
                     self.handle_invalid_block_event(blockhash).await?;
                 }
-                OrganiseEvent::CandidateChanged => {
+                OrganiseWakeup::CandidateChanged => {
                     self.advance_confirmed_and_drain().await?;
                 }
             }
         }
         info!("Organise worker stopped - channel closed");
         Ok(())
+    }
+
+    /// Wait for the next thing to handle: a candidate changed signal or an
+    /// organise channel event. `None` once the channel closes.
+    ///
+    /// A pending candidate changed signal is taken first, so confirmation
+    /// catches up before the events queued behind it. It holds one stored
+    /// permit at most, so it cannot starve the channel.
+    async fn next_wakeup(&mut self) -> Option<OrganiseWakeup> {
+        tokio::select! {
+            biased;
+            () = self.candidate_changed.notified() => Some(OrganiseWakeup::CandidateChanged),
+            event = self.organise_rx.recv() => event.map(OrganiseWakeup::Event),
+        }
     }
 
     /// Handle a single share block: gate it on its parent, then follow up.
@@ -1076,6 +1124,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         )
     }
 
@@ -1198,6 +1247,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Drop sender so recv() returns None immediately
@@ -1275,6 +1325,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1359,6 +1410,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             Arc::new(mock_validator),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1437,6 +1489,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1527,6 +1580,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1611,6 +1665,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1712,6 +1767,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1791,6 +1847,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -1803,10 +1860,10 @@ mod tests {
         assert!(worker.run().await.is_ok());
     }
 
-    /// A header-only reorg onto a branch that is already BlockValid sends
-    /// CandidateChanged, and that event alone advances the confirmed chain:
-    /// organise_block runs with no block event, and no block is validated,
-    /// marked or promoted again.
+    /// A header-only reorg onto a branch that is already BlockValid raises the
+    /// candidate changed signal, and that signal alone advances the confirmed
+    /// chain: organise_block runs with no block event, and no block is
+    /// validated, marked or promoted again.
     #[tokio::test]
     async fn test_candidate_changed_confirms_block_valid_branch_without_block_event() {
         let (organise_tx, organise_rx) = create_organise_channel();
@@ -1853,6 +1910,7 @@ mod tests {
 
         let monitoring_tx = create_monitoring_event_channel();
         let (notify_tx, mut notify_rx) = create_test_notify_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
@@ -1862,17 +1920,94 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            candidate_changed_signal.clone(),
         );
 
-        organise_tx
-            .send(OrganiseEvent::CandidateChanged)
-            .await
-            .unwrap();
+        candidate_changed_signal.notify_one();
         drop(organise_tx);
 
         assert!(worker.run().await.is_ok());
         //* Confirmed caught up to the candidate tip, so miners get new work.
         assert!(matches!(notify_rx.try_recv(), Ok(NotifyCmd::NewNotify)));
+    }
+
+    /// Regression: the candidate changed signal is not lost behind queued
+    /// events that never run organise_block.
+    ///
+    /// Duplicate events for blocks that are already BlockValid are skipped
+    /// before any organise_block call, so a backlog of them cannot stand in
+    /// for the signal; a `try_send` event dropped on a full channel used to
+    /// rely on exactly that. The signal is raised while those events wait, and
+    /// organise_block must still run for it.
+    #[tokio::test]
+    async fn test_candidate_changed_signal_runs_organise_block_behind_duplicate_events() {
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        //* The startup seed finds no candidate block at the lower tip, so it
+        //* scans from confirmed tip + 1.
+        mock_chain_handle
+            .expect_get_candidate_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(10)));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(12)));
+        mock_chain_handle
+            .expect_clone()
+            .return_once(MockChainStoreHandle::new);
+        //* Every queued block is a duplicate of a BlockValid block.
+        mock_chain_handle.expect_has_status().returning(|_, _| true);
+        //* Once for the startup pass, once for the signal.
+        mock_chain_handle
+            .expect_organise_block()
+            .times(2)
+            .returning(|| Ok(None));
+        mock_chain_handle.expect_mark_block_valid().never();
+        mock_chain_handle.expect_promote_block().never();
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator.expect_validate_with_chain_context().never();
+        let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
+
+        let monitoring_tx = create_monitoring_event_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
+        let worker = OrganiseWorker::new(
+            organise_rx,
+            create_validation_channel().0,
+            mock_chain_handle,
+            monitoring_tx,
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            share_validator,
+            candidate_changed_signal.clone(),
+        );
+
+        //* Duplicate events wait in the channel when the candidate chain changes.
+        organise_tx
+            .send(OrganiseEvent::Block {
+                share_block: TestShareBlockBuilder::new().nonce(0x0000d001).build(),
+                content_validated: true,
+            })
+            .await
+            .unwrap();
+        organise_tx
+            .send(OrganiseEvent::Block {
+                share_block: TestShareBlockBuilder::new().nonce(0x0000d002).build(),
+                content_validated: true,
+            })
+            .await
+            .unwrap();
+        candidate_changed_signal.notify_one();
+        drop(organise_tx);
+
+        assert!(worker.run().await.is_ok());
     }
 
     #[tokio::test]
@@ -1939,6 +2074,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2019,6 +2155,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2103,6 +2240,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2193,6 +2331,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2271,6 +2410,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2354,6 +2494,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2449,6 +2590,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         worker
@@ -2552,6 +2694,7 @@ mod tests {
             metrics.clone(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         organise_tx
@@ -2649,6 +2792,7 @@ mod tests {
             metrics.clone(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Make the confirmed share a real bitcoin block: the regtest genesis
@@ -2756,6 +2900,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Block A: parent height 100, will be buffered
@@ -2863,6 +3008,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2939,6 +3085,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3013,6 +3160,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3078,6 +3226,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            create_candidate_changed_signal(),
         )
     }
 
@@ -3186,6 +3335,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             Arc::new(mock_validator),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3239,6 +3389,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let blockhash = TestShareBlockBuilder::new()
@@ -3281,6 +3432,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let blockhash = TestShareBlockBuilder::new()
@@ -3354,6 +3506,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             Arc::new(mock_validator),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3417,6 +3570,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3492,6 +3646,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Two distinct blocks buffered under the same parent height (5).
@@ -3636,6 +3791,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Deliver the child before the parent (out of order).
@@ -3763,6 +3919,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // C buffered under intermediate height 7 (between old tip 5 and new tip 10).
@@ -3847,6 +4004,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             share_validator,
+            create_candidate_changed_signal(),
         );
 
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -3911,6 +4069,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let outcome = worker
@@ -3975,6 +4134,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let outcome = worker
@@ -4056,6 +4216,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         // Close the organise channel so run() exits once the seed has fired.
@@ -4099,6 +4260,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         let result = worker.run().await;
@@ -4155,6 +4317,7 @@ mod tests {
             create_test_metrics_handle(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
         );
 
         //* No event is ever sent: the channel closes straight away.

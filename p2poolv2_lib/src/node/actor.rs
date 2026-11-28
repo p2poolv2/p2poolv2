@@ -17,7 +17,9 @@ use crate::node::SwarmSend;
 use crate::node::dns_seeds;
 use crate::node::emission_worker::EmissionWorker;
 use crate::node::messages::Message;
-use crate::node::organise_worker::{OrganiseWorker, create_organise_channel};
+use crate::node::organise_worker::{
+    OrganiseWorker, create_candidate_changed_signal, create_organise_channel,
+};
 use crate::node::p2p_health::P2pHealth;
 use crate::node::p2p_message_handlers::receivers::block_receiver::{
     BlockReceiver, create_block_receiver_channel,
@@ -341,6 +343,8 @@ impl NodeActor {
     ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error>> {
         // Create organise channel
         let (organise_tx, organise_rx) = create_organise_channel();
+        // Header sync (response worker) wakes the organise worker with this.
+        let candidate_changed_signal = create_candidate_changed_signal();
 
         // Create validation channel
         let (validation_tx, validation_rx) = create_validation_channel();
@@ -394,6 +398,7 @@ impl NodeActor {
             metrics.clone(),
             pplns_window.clone(),
             share_validator.clone(),
+            candidate_changed_signal.clone(),
         );
         let mut workers: JoinSet<Result<(), String>> = JoinSet::new();
         let mut worker_names: HashMap<tokio::task::Id, &'static str> = HashMap::with_capacity(4);
@@ -456,7 +461,7 @@ impl NodeActor {
             node.swarm_tx.clone(),
             block_fetcher_tx_for_response,
             validation_tx_for_response,
-            organise_tx.clone(),
+            candidate_changed_signal,
             block_receiver_tx_for_response,
             share_validator.clone(),
         );
