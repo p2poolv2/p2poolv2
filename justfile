@@ -32,7 +32,7 @@ _default:
 # sim` regardless, so the extra cost is only re-executing the unit tests.
 test package="":
     cargo nextest run {{ if package == "" { "" } else { "-p " + package } }}
-    {{ if package == "" { "cargo nextest run -p p2poolv2_lib --features sim" } else { "true" } }}
+    {{ if package == "" { "cargo nextest run -p p2poolv2_lib -p p2poolv2_tests --features sim" } else { "true" } }}
 
 # Run a specific test in a package with debug logging and no output capture
 debug-test package="p2poolv2_tests" testname="":
