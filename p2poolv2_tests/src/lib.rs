@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#[cfg(all(test, feature = "sim"))]
+mod branch_sync_test;
 #[cfg(test)]
 mod common;
 #[cfg(test)]

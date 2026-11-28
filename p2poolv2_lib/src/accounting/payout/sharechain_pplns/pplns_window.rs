@@ -21,6 +21,7 @@ use bitcoin::BlockHash;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::ops::Index;
 use tracing::debug;
 
 /// The PPLNS window: a coinbase pays `PPLNS_WINDOW_SHARES` shares, each
@@ -139,6 +140,121 @@ struct ConfirmedEntry {
     uncle_entries: Vec<UncleEntry>,
 }
 
+/// Confirmed entries ordered newest-to-oldest, with a set of their hashes.
+///
+/// Wraps the deque so every change goes through a method that updates the
+/// set with it, and a membership check can never drift from the deque.
+///
+/// The set answers the common question, whether a hash is cached at all, in
+/// constant time. Only a hash that is cached pays for a scan to find its
+/// index.
+struct ConfirmedEntries {
+    entries: VecDeque<ConfirmedEntry>,
+    blockhashes: HashSet<BlockHash>,
+}
+
+impl ConfirmedEntries {
+    /// Create an empty collection with room for `capacity` entries.
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity),
+            blockhashes: HashSet::with_capacity(capacity),
+        }
+    }
+
+    /// Add a newer entry at the front.
+    fn push_front(&mut self, entry: ConfirmedEntry) {
+        self.blockhashes.insert(entry.blockhash);
+        self.entries.push_front(entry);
+    }
+
+    /// Add an older entry at the back. Only the benchmark loader and tests
+    /// build the deque from the back.
+    #[cfg(any(test, feature = "test-utils"))]
+    fn push_back(&mut self, entry: ConfirmedEntry) {
+        self.blockhashes.insert(entry.blockhash);
+        self.entries.push_back(entry);
+    }
+
+    /// Remove the newest entry.
+    fn pop_front(&mut self) -> Option<ConfirmedEntry> {
+        let entry = self.entries.pop_front()?;
+        self.blockhashes.remove(&entry.blockhash);
+        Some(entry)
+    }
+
+    /// Remove the oldest entry.
+    fn pop_back(&mut self) -> Option<ConfirmedEntry> {
+        let entry = self.entries.pop_back()?;
+        self.blockhashes.remove(&entry.blockhash);
+        Some(entry)
+    }
+
+    /// Keep only the newest `length` entries.
+    #[cfg(test)]
+    fn truncate(&mut self, length: usize) {
+        while self.entries.len() > length {
+            self.pop_back();
+        }
+    }
+
+    /// Remove every entry.
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.blockhashes.clear();
+    }
+
+    /// Reserve room for `additional` more entries.
+    #[cfg(any(test, feature = "test-utils"))]
+    fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+        self.blockhashes.reserve(additional);
+    }
+
+    /// Deque index of the entry with this blockhash, newest first. `None`
+    /// when no cached entry has it.
+    ///
+    /// A missing hash costs one set lookup; a cached one adds a scan up to
+    /// its index.
+    fn index_of(&self, blockhash: &BlockHash) -> Option<usize> {
+        if !self.blockhashes.contains(blockhash) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .position(|entry| entry.blockhash == *blockhash)
+    }
+
+    fn front(&self) -> Option<&ConfirmedEntry> {
+        self.entries.front()
+    }
+
+    fn back(&self) -> Option<&ConfirmedEntry> {
+        self.entries.back()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterate newest to oldest.
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, ConfirmedEntry> {
+        self.entries.iter()
+    }
+}
+
+impl Index<usize> for ConfirmedEntries {
+    type Output = ConfirmedEntry;
+
+    fn index(&self, index: usize) -> &ConfirmedEntry {
+        &self.entries[index]
+    }
+}
+
 /// Why accumulating the window stopped.
 ///
 /// `WindowFull` is a property of the chain, so every node reaches it at the
@@ -226,8 +342,9 @@ impl From<Box<dyn Error + Send + Sync>> for WindowError {
 /// cache maintenance logic.
 pub struct PplnsWindow {
     /// Confirmed share entries ordered newest-to-oldest, capped at the window
-    /// plus its eviction buffer (`cache_capacity`).
-    confirmed_entries: VecDeque<ConfirmedEntry>,
+    /// plus its eviction buffer (`cache_capacity`), with a set of their
+    /// hashes so `find_start_index` rejects an uncached hash without a scan.
+    confirmed_entries: ConfirmedEntries,
     /// The blockhash of the chain tip when this cache was last updated.
     cached_tip_blockhash: Option<BlockHash>,
     /// The height of the highest confirmed share in the cache.
@@ -249,7 +366,7 @@ impl PplnsWindow {
     /// Create an empty PplnsWindow with preallocated capacity.
     pub fn new(network: bitcoin::Network) -> Self {
         Self {
-            confirmed_entries: VecDeque::with_capacity(INITIAL_ENTRIES_CAPACITY),
+            confirmed_entries: ConfirmedEntries::with_capacity(INITIAL_ENTRIES_CAPACITY),
             cached_tip_blockhash: None,
             cached_top_height: None,
             address_keys: AddressKeys::default(),
@@ -406,6 +523,10 @@ impl PplnsWindow {
     /// validator computing the window at different moments would derive
     /// different distributions.
     ///
+    /// Each step checks the parent against the window with
+    /// `find_start_index`, which rejects an uncached parent without a scan,
+    /// so the walk costs one header read per step plus one scan at the end.
+    ///
     /// Errors when the walk runs off the end of the stored chain without
     /// reaching a confirmed ancestor (`get_share_header` returns
     /// `NotFound`: the anchor is unresolvable) or when any store read
@@ -469,10 +590,14 @@ impl PplnsWindow {
 
     /// Find the index of the entry matching the given blockhash.
     /// Returns `None` when the hash is not found in the window.
+    ///
+    /// An uncached hash is rejected by a set lookup, without a scan.
+    /// `collect_candidate_headers` calls this at every step of its walk and
+    /// every step but the last misses, so scanning on each miss made an
+    /// anchor deep off the confirmed chain cost depth times cache size. Only
+    /// the final hit scans, up to the entry it finds.
     fn find_start_index(&self, start_hash: BlockHash) -> Option<usize> {
-        self.confirmed_entries
-            .iter()
-            .position(|entry| entry.blockhash == start_hash)
+        self.confirmed_entries.index_of(&start_hash)
     }
 
     /// Height of the paying share: the share whose parent is the anchor.
@@ -571,7 +696,7 @@ impl PplnsWindow {
     /// tip-anchored `get_distribution` performed inline.
     fn prune_unreferenced_keys(&mut self) {
         let mut referenced = vec![false; self.address_keys.len()];
-        for entry in &self.confirmed_entries {
+        for entry in self.confirmed_entries.iter() {
             referenced[entry.internal_key] = true;
             for uncle_entry in &entry.uncle_entries {
                 referenced[uncle_entry.internal_key] = true;
@@ -1637,6 +1762,100 @@ mod tests {
             window.cached_tip_blockhash,
             Some(short_headers[0].blockhash)
         );
+    }
+
+    /// An initial load (push_back, newest first) then an extension
+    /// (push_front) index every entry at its deque position.
+    #[test]
+    fn test_find_start_index_after_extension() {
+        let (headers, _) = build_test_chain(4, &[PUBKEY_G]);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        //* Initial load: heights 2, 1, 0 pushed newest first.
+        let entry_2 = entry_from_header(&mut window, &headers[1].header, 2);
+        let entry_1 = entry_from_header(&mut window, &headers[2].header, 1);
+        let entry_0 = entry_from_header(&mut window, &headers[3].header, 0);
+        window.confirmed_entries.push_back(entry_2);
+        window.confirmed_entries.push_back(entry_1);
+        window.confirmed_entries.push_back(entry_0);
+        //* Extension: height 3 arrives at the front.
+        let entry_3 = entry_from_header(&mut window, &headers[0].header, 3);
+        window.confirmed_entries.push_front(entry_3);
+
+        assert_eq!(window.find_start_index(headers[0].blockhash), Some(0));
+        assert_eq!(window.find_start_index(headers[1].blockhash), Some(1));
+        assert_eq!(window.find_start_index(headers[2].blockhash), Some(2));
+        assert_eq!(window.find_start_index(headers[3].blockhash), Some(3));
+    }
+
+    /// A reorg unwinds entries from the front; the removed entry is no longer
+    /// found and the rest shift down.
+    #[test]
+    fn test_find_start_index_after_reorg_unwind() {
+        let (headers, _) = build_test_chain(3, &[PUBKEY_G]);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let entry_0 = entry_from_header(&mut window, &headers[2].header, 0);
+        let entry_1 = entry_from_header(&mut window, &headers[1].header, 1);
+        let entry_2 = entry_from_header(&mut window, &headers[0].header, 2);
+        window.confirmed_entries.push_front(entry_0);
+        window.confirmed_entries.push_front(entry_1);
+        window.confirmed_entries.push_front(entry_2);
+
+        window.remove_entries_above_height(1);
+
+        assert_eq!(window.find_start_index(headers[0].blockhash), None);
+        assert_eq!(window.find_start_index(headers[1].blockhash), Some(0));
+        assert_eq!(window.find_start_index(headers[2].blockhash), Some(1));
+    }
+
+    /// Eviction removes the oldest entry; it is no longer found and the
+    /// newer entries keep their indexes.
+    #[test]
+    fn test_find_start_index_after_eviction() {
+        let (headers, _) = build_test_chain(3, &[PUBKEY_G]);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let entry_0 = entry_from_header(&mut window, &headers[2].header, 0);
+        let entry_1 = entry_from_header(&mut window, &headers[1].header, 1);
+        let entry_2 = entry_from_header(&mut window, &headers[0].header, 2);
+        window.confirmed_entries.push_front(entry_0);
+        window.confirmed_entries.push_front(entry_1);
+        window.confirmed_entries.push_front(entry_2);
+
+        window.confirmed_entries.pop_back();
+
+        assert_eq!(window.find_start_index(headers[0].blockhash), Some(0));
+        assert_eq!(window.find_start_index(headers[1].blockhash), Some(1));
+        assert_eq!(window.find_start_index(headers[2].blockhash), None);
+    }
+
+    /// Invalidation forgets every entry, and an entry loaded afterwards is
+    /// indexed from the front again.
+    #[test]
+    fn test_find_start_index_after_invalidate() {
+        let (headers, _) = build_test_chain(2, &[PUBKEY_G]);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let entry_0 = entry_from_header(&mut window, &headers[1].header, 0);
+        let entry_1 = entry_from_header(&mut window, &headers[0].header, 1);
+        window.confirmed_entries.push_front(entry_0);
+        window.confirmed_entries.push_front(entry_1);
+
+        window.invalidate();
+        assert_eq!(window.find_start_index(headers[0].blockhash), None);
+        assert_eq!(window.find_start_index(headers[1].blockhash), None);
+
+        let reloaded = entry_from_header(&mut window, &headers[1].header, 0);
+        window.confirmed_entries.push_front(reloaded);
+        assert_eq!(window.find_start_index(headers[1].blockhash), Some(0));
+    }
+
+    /// A hash that was never cached is not found.
+    #[test]
+    fn test_find_start_index_for_never_cached_hash() {
+        let (headers, _) = build_test_chain(2, &[PUBKEY_G]);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let entry_0 = entry_from_header(&mut window, &headers[1].header, 0);
+        window.confirmed_entries.push_front(entry_0);
+
+        assert_eq!(window.find_start_index(headers[0].blockhash), None);
     }
 
     #[test]

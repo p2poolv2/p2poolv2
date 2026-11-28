@@ -61,3 +61,6 @@ pub fn default_test_config() -> Config {
         forks: ForksConfig::default(),
     }
 }
+
+#[cfg(feature = "sim")]
+pub mod sim_node;
