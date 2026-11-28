@@ -480,6 +480,7 @@ impl NodeActor {
             emissions_rx,
             chain_store_handle.clone(),
             validation_tx_for_emission,
+            metrics.clone(),
         );
         let emission_worker_id = workers
             .spawn(async move {

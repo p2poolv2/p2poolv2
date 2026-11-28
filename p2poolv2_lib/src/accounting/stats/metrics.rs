@@ -42,6 +42,12 @@ pub struct PoolMetrics {
     /// hashrate is derived separately from confirmed-chain total work.
     #[serde(default)]
     pub work_since_last_block: f64,
+    /// Found shares the emission worker dropped because no future block can
+    /// reference them as uncles: their parent is more than `MAX_UNCLES_DEPTH`
+    /// below the mining base. A steady rise means a miner is working on an
+    /// old job. Runtime-only (not persisted).
+    #[serde(default)]
+    pub stale_shares_dropped_total: u64,
 }
 
 impl Default for PoolMetrics {
@@ -60,6 +66,7 @@ impl Default for PoolMetrics {
             users: HashMap::with_capacity(INITIAL_USER_MAP_CAPACITY),
             pool_difficulty: 0,
             work_since_last_block: 0.0,
+            stale_shares_dropped_total: 0,
         }
     }
 }
@@ -89,6 +96,9 @@ pub enum MetricsMessage {
         response: oneshot::Sender<()>,
     },
     RecordShareRejected {
+        response: oneshot::Sender<()>,
+    },
+    RecordStaleShareDropped {
         response: oneshot::Sender<()>,
     },
     ResetBlockEffort {
@@ -165,6 +175,10 @@ impl MetricsActor {
             }
             MetricsMessage::RecordShareRejected { response } => {
                 self.record_share_rejected();
+                let _ = response.send(());
+            }
+            MetricsMessage::RecordStaleShareDropped { response } => {
+                self.metrics.stale_shares_dropped_total += 1;
                 let _ = response.send(());
             }
             MetricsMessage::ResetBlockEffort { response } => {
@@ -337,6 +351,21 @@ impl MetricsHandle {
             })
             .await
             .expect("Error recording share");
+        response_rx.await
+    }
+
+    /// Record a found share the emission worker dropped as beyond uncle
+    /// depth of the mining base.
+    pub async fn record_stale_share_dropped(
+        &self,
+    ) -> Result<(), tokio::sync::oneshot::error::RecvError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.sender
+            .send(MetricsMessage::RecordStaleShareDropped {
+                response: response_tx,
+            })
+            .await
+            .expect("Error recording stale share drop");
         response_rx.await
     }
 

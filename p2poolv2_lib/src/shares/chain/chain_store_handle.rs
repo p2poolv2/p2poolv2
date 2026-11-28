@@ -13,7 +13,7 @@ use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::config::PoolMode;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
-use crate::store::dag_store::{BlockValidSearch, ShareDag, UncleInfo};
+use crate::store::dag_store::{BlockValidSearch, MAX_UNCLES_DEPTH, ShareDag, UncleInfo};
 use crate::store::found_block::{FoundBlock, LatestFoundBlocks};
 use crate::store::prune_blocks::{PruneStats, get_range_to_prune};
 use crate::store::script_history::{ScriptHash, ScriptHistoryPage};
@@ -691,6 +691,33 @@ impl ChainStoreHandle {
         }
     }
 
+    /// Whether a share built on `parent` can no longer be referenced as an
+    /// uncle: `parent` is more than `MAX_UNCLES_DEPTH` below the mining base.
+    ///
+    /// A future block on the mining base B can reference a share as an uncle
+    /// only if the share's parent is at most `MAX_UNCLES_DEPTH` below B
+    /// (`validate_uncle_positions`; `find_uncles` selects from the same
+    /// depth). Measured against this node's mining base rather than the
+    /// candidate tip, so a share on the current base is never beyond, even
+    /// when a body-withholding chain leads the candidate chain. A base that
+    /// moved below `parent`, after a reorg, never makes it beyond.
+    ///
+    /// `Ok(false)` when either block has no height recorded.
+    pub fn is_beyond_uncle_depth_of_mining_base(
+        &self,
+        parent: &BlockHash,
+    ) -> Result<bool, StoreError> {
+        let mining_base = self.get_mining_base()?;
+        let base_height = self.get_block_metadata(&mining_base)?.expected_height;
+        let parent_height = self.get_block_metadata(parent)?.expected_height;
+        Ok(match (base_height, parent_height) {
+            (Some(base_height), Some(parent_height)) => {
+                base_height > parent_height.saturating_add(u32::from(MAX_UNCLES_DEPTH))
+            }
+            _ => false,
+        })
+    }
+
     /// The mining base and the uncles to reference when building on it.
     ///
     /// Uncles come from `find_uncles`, excluding the mining base and its
@@ -1128,6 +1155,7 @@ mockall::mock! {
         pub fn get_candidate_tip_header(&self) -> Result<ShareHeader, StoreError>;
         pub fn is_current(&self) -> bool;
         pub fn get_mining_base(&self) -> Result<BlockHash, StoreError>;
+        pub fn is_beyond_uncle_depth_of_mining_base(&self, parent: &BlockHash) -> Result<bool, StoreError>;
         pub fn get_mining_base_and_uncles(&self) -> Result<(BlockHash, Vec<BlockHash>), StoreError>;
         pub fn get_share_height_and_time(&self, share_hash: &BlockHash) -> Result<(u32, u32), StoreError>;
         pub fn get_genesis_blockhash(&self) -> Option<BlockHash>;
@@ -2626,6 +2654,58 @@ mod tests {
                 entries: Vec::new(),
                 has_more: false,
             }
+        );
+    }
+    /// A parent four below the mining base (the confirmed tip at 5, nothing
+    /// validated above it) can no longer be an uncle's parent.
+    #[tokio::test]
+    async fn test_parent_beyond_uncle_depth_of_mining_base() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 5).await;
+
+        assert!(
+            chain_store_handle
+                .is_beyond_uncle_depth_of_mining_base(&blocks[1].block_hash())
+                .unwrap()
+        );
+    }
+
+    /// A parent three below the mining base is still within uncle depth.
+    #[tokio::test]
+    async fn test_parent_at_uncle_depth_of_mining_base() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 5).await;
+
+        assert!(
+            !chain_store_handle
+                .is_beyond_uncle_depth_of_mining_base(&blocks[2].block_hash())
+                .unwrap()
+        );
+    }
+
+    /// The mining base itself is the parent of every fresh share.
+    #[tokio::test]
+    async fn test_mining_base_is_not_beyond_uncle_depth() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 5).await;
+
+        assert!(
+            !chain_store_handle
+                .is_beyond_uncle_depth_of_mining_base(&blocks[5].block_hash())
+                .unwrap()
+        );
+    }
+
+    /// An unknown parent is a read error, not a verdict.
+    #[tokio::test]
+    async fn test_unknown_parent_uncle_depth_is_an_error() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        build_confirmed_test_chain(&chain_store_handle, 5).await;
+
+        assert!(
+            chain_store_handle
+                .is_beyond_uncle_depth_of_mining_base(&BlockHash::all_zeros())
+                .is_err()
         );
     }
 }
