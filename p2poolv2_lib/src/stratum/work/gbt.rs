@@ -6,7 +6,7 @@ use crate::stratum::work::block_template::BlockTemplate;
 use crate::stratum::work::error::WorkError;
 use crate::stratum::work::notify::{NotifyCmd, NotifySender};
 use bitcoin::hashes::{Hash, sha256d};
-use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient};
+use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient, BitcoindRpcError};
 use std::sync::Arc;
 use tracing::{debug, error, instrument};
 
@@ -72,24 +72,21 @@ fn compute_merkle_branches(input_txids: Vec<sha256d::Hash>) -> Vec<sha256d::Hash
 
 /// Get a new blocktemplate from the bitcoind server
 /// Parse the received JSON into a BlockTemplate struct and return it.
+///
+/// Keeps bitcoind's error as is, so the caller can tell rejected request
+/// parameters apart from a passing failure. A template that does not parse is
+/// returned as `BitcoindRpcError::ParseError`.
 #[instrument(level = "debug", skip(bitcoind))]
 async fn get_block_template(
     bitcoind: &BitcoindRpcClient,
     network: bitcoin::Network,
-) -> Result<BlockTemplate, Box<dyn std::error::Error + Send + Sync>> {
-    match bitcoind.getblocktemplate(network).await {
-        Ok(blocktemplate_json) => {
-            match serde_json::from_str::<BlockTemplate>(blocktemplate_json.as_str()) {
-                Ok(template) => Ok(template),
-                Err(e) => Err(Box::new(WorkError {
-                    message: e.to_string(),
-                })),
-            }
+) -> Result<BlockTemplate, BitcoindRpcError> {
+    let blocktemplate_json = bitcoind.getblocktemplate(network).await?;
+    serde_json::from_str::<BlockTemplate>(blocktemplate_json.as_str()).map_err(|error| {
+        BitcoindRpcError::ParseError {
+            message: format!("Failed to parse block template: {error}"),
         }
-        Err(e) => Err(Box::new(WorkError {
-            message: e.to_string(),
-        })),
-    }
+    })
 }
 
 /// Fetch a block template from bitcoind and send it to the notifier.
@@ -98,11 +95,14 @@ async fn get_block_template(
 /// fetch failed. A failed fetch is logged and left to the next poll or ZMQ
 /// notification, because bitcoind being unreachable or busy passes on its own.
 ///
-/// Returns an error when the template requires a rule (`!` prefix) that
-/// P2Poolv2 does not implement. That does not pass on its own: every later
-/// template requires the same rule, and the notifier would keep handing miners
-/// the last template that passed, on a previousblockhash bitcoin has moved
-/// past.
+/// Returns an error when P2Poolv2 does not implement a rule bitcoind
+/// requires: either bitcoind rejects the request parameters
+/// (`RPC_INVALID_PARAMETER`, how Bitcoin Core refuses a client that does not
+/// declare a rule an active deployment needs), or the template marks such a
+/// rule required (`!` prefix). That does not pass on its own:
+/// every later request hits the same rule, and the notifier would keep handing
+/// miners the last template that passed, on a previousblockhash bitcoin has
+/// moved past.
 async fn fetch_and_send_template(
     bitcoind: &BitcoindRpcClient,
     network: bitcoin::Network,
@@ -110,6 +110,11 @@ async fn fetch_and_send_template(
 ) -> Result<bool, WorkError> {
     let template = match get_block_template(bitcoind, network).await {
         Ok(template) => template,
+        Err(error) if error.is_invalid_parameter() => {
+            return Err(WorkError {
+                message: format!("bitcoind rejected getblocktemplate request: {error}"),
+            });
+        }
         Err(error) => {
             error!("Error getting block template: {error}");
             return Ok(false);
@@ -134,7 +139,7 @@ async fn fetch_and_send_template(
 /// Otherwise, poll for new block templates every poll_interval seconds.
 ///
 /// Runs until the ZMQ channel closes, then returns Ok. Returns an error when
-/// the bitcoind client cannot be built, or when a template requires a rule
+/// the bitcoind client cannot be built, or when bitcoind requires a rule
 /// P2Poolv2 does not implement; the node shuts down on either error.
 pub async fn start_gbt(
     bitcoin_config: BitcoinRpcConfig,
@@ -406,6 +411,8 @@ mod gbt_server_tests {
     use super::*;
     use bitcoindrpc::test_utils::{mock_method, setup_mock_bitcoin_rpc};
     use tokio::sync::mpsc;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
 
     #[tokio::test]
     async fn test_start_gbt_trigger_from_timeout() {
@@ -567,6 +574,64 @@ mod gbt_server_tests {
         );
 
         //* The rejected template never reached the notifier
+        assert!(template_rx.try_recv().is_err());
+    }
+
+    /// Bitcoin Core refuses getblocktemplate, rather than serving a template,
+    /// when an active deployment requires a rule we did not declare. That
+    /// refusal stops the fetcher with an error, like an unsupported rule in a
+    /// served template, instead of being treated as a passing failure.
+    #[tokio::test]
+    async fn test_start_gbt_returns_error_when_bitcoind_refuses_unsupported_rule() {
+        //* bitcoind answers getblocktemplate the way Core's JSON-RPC 1.0 handler does
+        let (mock_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "getblocktemplate"}),
+            ))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "result": null,
+                "error": {
+                    "code": -8,
+                    "message": "Support for 'futurerule' rule requires explicit client support"
+                },
+                "id": 0
+            })))
+            .mount(&mock_server)
+            .await;
+        mock_method(
+            &mock_server,
+            "getdifficulty",
+            serde_json::json!([]),
+            "1".into(),
+        )
+        .await;
+
+        let (_zmq_trigger_tx, zmq_trigger_rx) = mpsc::channel(1);
+        let (template_tx, mut template_rx) = mpsc::channel(10);
+
+        //* The first poll tick fires at once, so start_gbt returns on the first refusal
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            start_gbt(
+                bitcoinrpc_config,
+                template_tx,
+                1,
+                bitcoin::Network::Signet,
+                zmq_trigger_rx,
+            ),
+        )
+        .await
+        .expect("start_gbt should return instead of running on");
+
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bitcoind rejected getblocktemplate request: RPC error -8: Support for 'futurerule' rule requires explicit client support"
+        );
+
+        //* No template reached the notifier
         assert!(template_rx.try_recv().is_err());
     }
 }
