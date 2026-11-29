@@ -14,6 +14,8 @@ mod node_swarm_test;
 mod organise_pipeline_test;
 #[cfg(test)]
 mod pruned_serving_test;
+#[cfg(all(test, feature = "sim"))]
+mod stale_share_test;
 #[cfg(test)]
 mod stratum_server_test;
 #[cfg(test)]

@@ -168,21 +168,21 @@ impl SimNode {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    /// Mine one share on this node's mining base and wait until it is the
-    /// confirmed tip. Returns its hash.
-    pub async fn mine_share(&mut self) -> bitcoin::BlockHash {
-        let height_before = self.confirmed_height();
-
-        //* Rebuild work on the current mining base.
+    /// Build a job on the current mining base, as the notifier hands one to
+    /// miners. A job kept while the node mines on is a stuck miner's job.
+    pub async fn prepare_job(&mut self) -> Arc<PreparedNotifyParams> {
         self.template_rx.borrow_and_update();
         self.notify_tx.send(NotifyCmd::NewNotify).await.unwrap();
         self.template_rx.changed().await.unwrap();
-        let prepared = self
-            .template_rx
+        self.template_rx
             .borrow_and_update()
             .clone()
-            .expect("notifier published work");
+            .expect("notifier published work")
+    }
 
+    /// Build a share on `job` and hand it to the node, as stratum does for a
+    /// found share. Does not wait for the node to process it.
+    pub async fn emit_share(&mut self, job: &PreparedNotifyParams) {
         self.shares_mined += 1;
         let enonce2_hex = format!("{:016x}", self.shares_mined);
         let ntime = SystemTime::now()
@@ -190,7 +190,7 @@ impl SimNode {
             .unwrap()
             .as_secs() as u32;
         let built = build_sim_emission(SimShareParams {
-            prepared: &prepared,
+            prepared: job,
             miner_address: &self.miner_address,
             share_address: &self.share_address,
             tracker: &self.tracker,
@@ -201,6 +201,14 @@ impl SimNode {
         })
         .unwrap();
         self.emissions_tx.send(built.emission).await.unwrap();
+    }
+
+    /// Mine one share on this node's mining base and wait until it is the
+    /// confirmed tip. Returns its hash.
+    pub async fn mine_share(&mut self) -> bitcoin::BlockHash {
+        let height_before = self.confirmed_height();
+        let job = self.prepare_job().await;
+        self.emit_share(&job).await;
 
         let confirmed = wait_until(SHARE_CONFIRM_TIMEOUT, || {
             self.confirmed_height() == height_before + 1
@@ -221,6 +229,12 @@ impl SimNode {
             tip = self.mine_share().await;
         }
         tip
+    }
+
+    /// Found shares this node dropped because no block can reference them as
+    /// uncles (`stale_shares_dropped_total`).
+    pub async fn stale_shares_dropped(&self) -> u64 {
+        self.metrics.get_metrics().await.stale_shares_dropped_total
     }
 
     /// Hash of the confirmed tip.

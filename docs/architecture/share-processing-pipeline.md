@@ -251,6 +251,9 @@ outside the worker, by the direct `organise_header` calls described above.
   candidate chain. A failed read keeps the share. A stale share that is also
   a bitcoin block (its header meets its own bitcoin target) is always stored,
   so every bitcoin block the pool finds stays on record in the share chain.
+  `get_mining_base` does not log; only job building warns when blocks stored
+  above the confirmed tip are not yet validated, as that would otherwise
+  repeat for every share while validation runs behind block download.
 - Calls `handle_stratum_share()` which builds the share, stores it, and
   organises its header onto the candidate chain
 - On success: sends
@@ -330,6 +333,19 @@ witness root bound, it follows from the header. See
 - Also waits on the candidate changed signal (taken before channel events):
   runs `organise_block` and drains the newly confirmed heights; no block is
   validated or promoted for it
+- After each event (and after the startup pass) sends miners new work
+  (`NotifyCmd::NewNotify`) when the mining base has moved since the last
+  work sent (`notify_if_mining_base_moved`), and either the new base is a
+  recent share (`ChainStoreHandle::is_share_recent`) or the confirmed chain
+  has caught up with the candidate tip.
+  - The mining base can move while the confirmed chain does not: while a
+    header-only chain leads the candidate chain, this node's own shares become
+    BlockValid and move the base. Without new work, miners would keep building
+    on the old base, and once it falls more than `MAX_UNCLES_DEPTH` behind,
+    the EmissionWorker drops their shares as never referenceable.
+  - The caught-up case covers the end of a sync on a quiet chain, whose last
+    share may be old. During a sync neither holds, so the backlog does not
+    refresh jobs for every block.
 - Error handling reacts to the validation failure kind (`FailureKind`):
   - `Consensus` (a rule broken with all data present): mark the block `Invalid`
     and continue; confirmation can then advance onto a valid sibling.
