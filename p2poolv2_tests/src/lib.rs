@@ -18,5 +18,7 @@ mod pruned_serving_test;
 mod stale_share_test;
 #[cfg(test)]
 mod stratum_server_test;
+#[cfg(all(test, feature = "sim"))]
+mod sync_scenarios_test;
 #[cfg(test)]
 mod test_api_server_health_check;
