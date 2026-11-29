@@ -65,6 +65,17 @@ struct JsonRpcError {
     message: String,
 }
 
+/// The error part of a JSON-RPC 1.0 response, read from the body of a
+/// non-success HTTP reply. Bitcoin Core answers a failed 1.0 request with
+/// HTTP 500 (400 or 404 for some codes) and the error object in the body.
+#[derive(Deserialize, Debug)]
+struct JsonRpcErrorResponse {
+    error: JsonRpcError,
+}
+
+/// Bitcoin Core `RPC_INVALID_PARAMETER`.
+const RPC_INVALID_PARAMETER: i32 = -8;
+
 #[derive(Deserialize, Clone)]
 #[allow(dead_code)]
 pub struct BitcoinRpcConfig {
@@ -82,6 +93,24 @@ impl std::fmt::Debug for BitcoinRpcConfig {
             .field("username", &self.username)
             .field("password", &"[redacted]")
             .finish()
+    }
+}
+
+/// Build the error for a non-success HTTP reply.
+///
+/// A body holding a JSON-RPC error object becomes `RpcError` with bitcoind's
+/// code and message, so callers can tell RPC failures apart. Any other body,
+/// such as a 401 from bad credentials, becomes `HttpError`.
+fn error_from_failed_response(status_code: u16, body: String) -> BitcoindRpcError {
+    match serde_json::from_str::<JsonRpcErrorResponse>(&body) {
+        Ok(response) => BitcoindRpcError::RpcError {
+            code: response.error.code,
+            message: response.error.message,
+        },
+        Err(_) => BitcoindRpcError::HttpError {
+            status_code,
+            message: body,
+        },
     }
 }
 
@@ -104,6 +133,23 @@ impl Error for BitcoindRpcError {
         }
     }
 }
+impl BitcoindRpcError {
+    /// True when bitcoind rejected the request parameters
+    /// (`RPC_INVALID_PARAMETER`).
+    ///
+    /// Classified by code only: bitcoind's messages are free text and may
+    /// differ between implementations and versions. Sending the same request
+    /// again gets the same answer. For `getblocktemplate` this is how Bitcoin
+    /// Core refuses a client that does not declare a rule it requires, such as
+    /// an active deployment the client does not support.
+    pub fn is_invalid_parameter(&self) -> bool {
+        matches!(
+            self,
+            BitcoindRpcError::RpcError { code, .. } if *code == RPC_INVALID_PARAMETER
+        )
+    }
+}
+
 impl fmt::Display for BitcoindRpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -208,10 +254,7 @@ impl BitcoindRpcClient {
                 "Error reaching bitcoin node with status={:?}. Message={:?}",
                 status_code, error_body
             );
-            return Err(BitcoindRpcError::HttpError {
-                status_code,
-                message: error_body,
-            });
+            return Err(error_from_failed_response(status_code, error_body));
         }
 
         let rpc_response: JsonRpcResponse<T> =
@@ -257,6 +300,11 @@ impl BitcoindRpcClient {
     /// rule: testnet5 marks it required (`!consensuscleanup`) and refuses
     /// templates to clients that do not declare it, and the coinbase we build
     /// already follows BIP 54. Nodes that do not know the rule ignore it.
+    ///
+    /// Retries failed requests with backoff, except a rejection of the request
+    /// parameters (see `BitcoindRpcError::is_invalid_parameter`), such as a
+    /// rule we do not declare, which is returned at once because a retry gets
+    /// the same answer.
     pub async fn getblocktemplate(
         &self,
         network: bitcoin::Network,
@@ -285,6 +333,10 @@ impl BitcoindRpcClient {
                     return Ok(result.to_string());
                 }
                 Err(e) => {
+                    //* Rejected parameters are rejected the same way on every retry
+                    if e.is_invalid_parameter() {
+                        return Err(e);
+                    }
                     attempt += 1;
                     last_error = Some(e);
 
@@ -805,5 +857,84 @@ mod tests {
         } else {
             panic!("Expected BitcoindRpcError::HttpError, got {result:?}");
         }
+    }
+
+    /// Bitcoin Core answers a failed JSON-RPC 1.0 request with HTTP 500 and
+    /// the error object in the body. The client reports bitcoind's code and
+    /// message rather than the raw body.
+    #[tokio::test]
+    async fn test_request_with_http_500_json_rpc_error_returns_rpc_error() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(header("Authorization", "Basic cDJwb29sOnAycG9vbA=="))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "result": null,
+                "error": {"code": -32601, "message": "Method not found"},
+                "id": 0
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let result: Result<f64, BitcoindRpcError> = client.get_difficulty().await;
+
+        if let Err(BitcoindRpcError::RpcError { code, message }) = result {
+            assert_eq!(code, -32601);
+            assert_eq!(message, "Method not found");
+        } else {
+            panic!("Expected BitcoindRpcError::RpcError, got {result:?}");
+        }
+    }
+
+    /// Bitcoin Core refuses getblocktemplate with RPC_INVALID_PARAMETER when an
+    /// active deployment requires a rule we did not declare. The refusal is
+    /// reported as an invalid parameter and is not retried.
+    #[tokio::test]
+    async fn test_getblocktemplate_invalid_parameter_is_not_retried() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(header("Authorization", "Basic cDJwb29sOnAycG9vbA=="))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "result": null,
+                "error": {
+                    "code": -8,
+                    "message": "Support for 'futurerule' rule requires explicit client support"
+                },
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let error = client
+            .getblocktemplate(bitcoin::Network::Bitcoin)
+            .await
+            .unwrap_err();
+
+        assert!(error.is_invalid_parameter());
+        assert_eq!(
+            error.to_string(),
+            "RPC error -8: Support for 'futurerule' rule requires explicit client support"
+        );
+        //* Dropping the server checks the single expected request
+        drop(mock_server);
+    }
+
+    /// Bitcoin Core in initial block download refuses getblocktemplate with
+    /// RPC_CLIENT_IN_INITIAL_DOWNLOAD. That passes on its own and is not an
+    /// invalid parameter.
+    #[test]
+    fn test_is_invalid_parameter_false_for_initial_download() {
+        let error = BitcoindRpcError::RpcError {
+            code: -10,
+            message: "Bitcoin Core is in initial sync and waiting for blocks...".to_string(),
+        };
+
+        assert!(!error.is_invalid_parameter());
     }
 }

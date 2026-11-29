@@ -23,9 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CLI share lookup prints `time` and `bitcoin_header.time` as unix
   seconds instead of a formatted UTC string, and `shares --dot` and
   `candidates --dot` labels show unix seconds instead of `HH:MM:SS`.
-- The node stops mining on a block template that marks required (`!`
-  prefix) a rule P2Poolv2 does not implement, and logs an error naming the
-  rule, instead of building blocks that may be invalid.
+- The node shuts down when bitcoind requires a rule P2Poolv2 does not
+  implement, and logs an error naming the rule, instead of building blocks
+  that may be invalid or leaving miners on the last template that passed.
+  This covers bitcoind rejecting the `getblocktemplate` request parameters
+  (`RPC_INVALID_PARAMETER`, which Bitcoin Core returns when an active
+  deployment needs an undeclared rule), and a template that marks such a
+  rule required (`!` prefix).
+- The bitcoind RPC client reports a JSON-RPC error carried in a non-200
+  HTTP reply as an RPC error with bitcoind's code and message, instead of
+  an HTTP error holding the raw body.
 - Stratum rejects a share whose extranonce2 is not the 8 bytes announced in
   `mining.subscribe`, and a coinbase with bytes left over after decoding.
   The miner can no longer shift the coinbase's BIP54 nSequence and nLockTime.
