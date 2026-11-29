@@ -203,20 +203,24 @@ impl SimNode {
         self.emissions_tx.send(built.emission).await.unwrap();
     }
 
-    /// Mine one share on this node's mining base and wait until it is the
-    /// confirmed tip. Returns its hash.
+    /// Mine one share on this node's mining base and wait until the
+    /// confirmed chain grows. Returns the confirmed tip.
+    ///
+    /// Waits for any growth rather than exactly one block: when other nodes
+    /// mine at the same time, their shares can confirm alongside this one, and
+    /// this share may end up an uncle instead.
     pub async fn mine_share(&mut self) -> bitcoin::BlockHash {
         let height_before = self.confirmed_height();
         let job = self.prepare_job().await;
         self.emit_share(&job).await;
 
         let confirmed = wait_until(SHARE_CONFIRM_TIMEOUT, || {
-            self.confirmed_height() == height_before + 1
+            self.confirmed_height() > height_before
         })
         .await;
         assert!(
             confirmed,
-            "mined share did not reach the confirmed tip above height {height_before}"
+            "the confirmed chain did not grow above height {height_before}"
         );
         tokio::time::sleep(SHARE_SPACING).await;
         self.confirmed_tip()
