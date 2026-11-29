@@ -116,10 +116,10 @@ pub enum NotifyCmd {
     },
     /// Rebuild and resend work using the latest template.
     ///
-    /// Sent by the organise worker when the confirmed chain catches
-    /// up to the candidate tip, meaning the payout distribution has
-    /// changed and miners need updated work, and also we avoid uncles
-    /// while miners build on previous blockhash
+    /// Sent by the organise worker when the mining base moves (see
+    /// `OrganiseWorker::notify_if_mining_base_moved`): miners need work on
+    /// the new base, with its payout distribution, so they do not build
+    /// uncles on the previous one.
     NewNotify,
 }
 

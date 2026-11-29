@@ -48,6 +48,18 @@ fn is_tip_current(tip_time: u32, now_secs: u64) -> bool {
     now_secs.saturating_sub(tip_time as u64) <= MAX_TIP_AGE_SECS
 }
 
+/// The block to mine the next share on, from `ChainStoreHandle::get_mining_base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiningBase {
+    /// The mining base.
+    pub blockhash: BlockHash,
+    /// Stored blocks above the confirmed tip searched without finding a
+    /// validated one. Non-zero only when the base fell back to the confirmed
+    /// tip while blocks above it are stored but not validated yet: validation
+    /// running behind block download. Header-only blocks are not counted.
+    pub unvalidated_above: usize,
+}
+
 /// Handle for chain-level store operations.
 ///
 /// Wraps `StoreHandle` to provide chain-level logic like height
@@ -673,22 +685,45 @@ impl ChainStoreHandle {
     /// Each share then adds work to the validated branch, so once that branch
     /// out-works the candidate tip, the candidate chain reorgs onto it and
     /// confirmation follows.
-    pub fn get_mining_base(&self) -> Result<BlockHash, StoreError> {
+    ///
+    /// Also reports how many blocks above the confirmed tip were searched
+    /// without finding a validated one (`MiningBase::unvalidated_above`), for
+    /// callers that warn about it. It does not log itself: it runs for every
+    /// found share and organised block, where a warning would repeat on every
+    /// call while validation runs behind block download.
+    pub fn get_mining_base(&self) -> Result<MiningBase, StoreError> {
         let store = self.store_handle.store();
         let top_confirmed = store.get_top_confirmed()?;
         match store.find_best_block_valid_descendant(&top_confirmed.hash)? {
-            BlockValidSearch::Found(blockhash) => Ok(blockhash),
+            BlockValidSearch::Found(blockhash) => Ok(MiningBase {
+                blockhash,
+                unvalidated_above: 0,
+            }),
             // Nothing above the confirmed tip: the ordinary state when
             // confirmation is keeping up with what we have validated.
-            BlockValidSearch::NotFound { visited: 0 } => Ok(top_confirmed.hash),
-            BlockValidSearch::NotFound { visited } => {
-                warn!(
-                    "Mining on confirmed tip {}: none of the {visited} blocks above it is BlockValid",
-                    top_confirmed.hash
-                );
-                Ok(top_confirmed.hash)
-            }
+            BlockValidSearch::NotFound { visited: 0 } => Ok(MiningBase {
+                blockhash: top_confirmed.hash,
+                unvalidated_above: 0,
+            }),
+            BlockValidSearch::NotFound { visited } => Ok(MiningBase {
+                blockhash: top_confirmed.hash,
+                unvalidated_above: visited,
+            }),
         }
+    }
+
+    /// Whether a share was mined recently: its header time is within the age
+    /// `is_current` allows the confirmed tip. False when its header cannot be
+    /// read.
+    pub fn is_share_recent(&self, share_hash: &BlockHash) -> bool {
+        let Ok(header) = self.get_share_header(share_hash) else {
+            return false;
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        is_tip_current(header.time, now_secs)
     }
 
     /// Whether a share built on `parent` can no longer be referenced as an
@@ -707,7 +742,7 @@ impl ChainStoreHandle {
         &self,
         parent: &BlockHash,
     ) -> Result<bool, StoreError> {
-        let mining_base = self.get_mining_base()?;
+        let mining_base = self.get_mining_base()?.blockhash;
         let base_height = self.get_block_metadata(&mining_base)?.expected_height;
         let parent_height = self.get_block_metadata(parent)?.expected_height;
         Ok(match (base_height, parent_height) {
@@ -734,7 +769,15 @@ impl ChainStoreHandle {
     /// `get_distribution_from_start_hash` follows the same parent pointers to
     /// build the payout and errors on a missing header.
     pub fn get_mining_base_and_uncles(&self) -> Result<(BlockHash, Vec<BlockHash>), StoreError> {
-        let mining_base = self.get_mining_base()?;
+        let MiningBase {
+            blockhash: mining_base,
+            unvalidated_above,
+        } = self.get_mining_base()?;
+        if unvalidated_above > 0 {
+            warn!(
+                "Mining on confirmed tip {mining_base}: none of the {unvalidated_above} blocks above it is BlockValid"
+            );
+        }
         let uncles = self.store_handle.store().find_uncles(&mining_base)?;
         Ok((mining_base, uncles))
     }
@@ -1154,7 +1197,8 @@ mockall::mock! {
         pub fn get_chain_tip_header(&self) -> Result<ShareHeader, StoreError>;
         pub fn get_candidate_tip_header(&self) -> Result<ShareHeader, StoreError>;
         pub fn is_current(&self) -> bool;
-        pub fn get_mining_base(&self) -> Result<BlockHash, StoreError>;
+        pub fn get_mining_base(&self) -> Result<MiningBase, StoreError>;
+        pub fn is_share_recent(&self, share_hash: &BlockHash) -> bool;
         pub fn is_beyond_uncle_depth_of_mining_base(&self, parent: &BlockHash) -> Result<bool, StoreError>;
         pub fn get_mining_base_and_uncles(&self) -> Result<(BlockHash, Vec<BlockHash>), StoreError>;
         pub fn get_share_height_and_time(&self, share_hash: &BlockHash) -> Result<(u32, u32), StoreError>;
@@ -1211,6 +1255,7 @@ mod tests {
     };
     use bitcoin::BlockHash;
     use bitcoin::hashes::Hash;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// A store already holding another share chain must be rejected, not
     /// quietly given a second genesis. This is the stale-store case an
@@ -1349,7 +1394,7 @@ mod tests {
 
         // No BlockValid block yet -> mining base is the confirmed (genesis) tip.
         assert_eq!(
-            chain_handle.get_mining_base().unwrap(),
+            chain_handle.get_mining_base().unwrap().blockhash,
             genesis.block_hash()
         );
     }
@@ -1378,7 +1423,10 @@ mod tests {
             .unwrap();
         store.commit_batch(batch).unwrap();
 
-        assert_eq!(chain_handle.get_mining_base().unwrap(), block.block_hash());
+        assert_eq!(
+            chain_handle.get_mining_base().unwrap().blockhash,
+            block.block_hash()
+        );
     }
 
     /// A validated block that forks off below the confirmed tip is never the
@@ -1416,7 +1464,7 @@ mod tests {
         store.commit_batch(batch).unwrap();
 
         assert_eq!(
-            chain_handle.get_mining_base().unwrap(),
+            chain_handle.get_mining_base().unwrap().blockhash,
             confirmed.block_hash(),
             "a sibling of the confirmed tip is not a descendant of it"
         );
@@ -1461,7 +1509,7 @@ mod tests {
         let expected = std::cmp::min(child_a.block_hash(), child_b.block_hash());
         let other = std::cmp::max(child_a.block_hash(), child_b.block_hash());
         assert_ne!(expected, other, "fixture must produce two distinct hashes");
-        assert_eq!(chain_handle.get_mining_base().unwrap(), expected);
+        assert_eq!(chain_handle.get_mining_base().unwrap().blockhash, expected);
     }
 
     /// Blocks sit above the confirmed tip but none is validated yet -- the
@@ -1491,7 +1539,7 @@ mod tests {
         store.commit_batch(batch).unwrap();
 
         assert_eq!(
-            chain_handle.get_mining_base().unwrap(),
+            chain_handle.get_mining_base().unwrap().blockhash,
             genesis.block_hash()
         );
     }
@@ -2707,5 +2755,62 @@ mod tests {
                 .is_beyond_uncle_depth_of_mining_base(&BlockHash::all_zeros())
                 .is_err()
         );
+    }
+    /// A share stamped now is recent.
+    #[tokio::test]
+    async fn test_share_stamped_now_is_recent() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 1).await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(blocks[1].block_hash().to_string())
+            .time(now)
+            .build();
+        confirm_test_block(&chain_store_handle, &share).await;
+
+        assert!(chain_store_handle.is_share_recent(&share.block_hash()));
+    }
+
+    /// A share stamped in 2023, as `build_confirmed_test_chain` stamps them,
+    /// is not recent.
+    #[tokio::test]
+    async fn test_old_share_is_not_recent() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 2).await;
+
+        assert!(!chain_store_handle.is_share_recent(&blocks[2].block_hash()));
+    }
+
+    /// A share whose header is not stored is not recent.
+    #[tokio::test]
+    async fn test_unknown_share_is_not_recent() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        build_confirmed_test_chain(&chain_store_handle, 1).await;
+
+        assert!(!chain_store_handle.is_share_recent(&BlockHash::all_zeros()));
+    }
+    /// A block stored above the confirmed tip but not yet validated leaves the
+    /// mining base on the confirmed tip, and is counted as unvalidated, which
+    /// job building warns about.
+    #[tokio::test]
+    async fn test_mining_base_counts_unvalidated_blocks_above_confirmed_tip() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 2).await;
+        //* Stored with its body, still HeaderValid: validation has not run.
+        let unvalidated = TestShareBlockBuilder::new()
+            .prev_share_blockhash(blocks[2].block_hash().to_string())
+            .nonce(0x0000c0de)
+            .build();
+        chain_store_handle
+            .add_share_block_and_organise_header(unvalidated)
+            .await
+            .unwrap();
+
+        let mining_base = chain_store_handle.get_mining_base().unwrap();
+        assert_eq!(mining_base.blockhash, blocks[2].block_hash());
+        assert_eq!(mining_base.unvalidated_above, 1);
     }
 }
