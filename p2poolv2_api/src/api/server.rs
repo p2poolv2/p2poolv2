@@ -215,11 +215,12 @@ pub async fn start_api_server(
 /// Bind a listener on each address and return the listeners with their
 /// shared port.
 ///
-/// When the requested port is 0, the port the OS picks for the first
-/// successful bind is reused for the remaining addresses, so all
-/// listeners share one port. An address that fails to bind is logged
-/// as a warning and skipped. Returns the last bind error if no address
-/// could be bound.
+/// When the requested port is 0 (used by tests; the node config rejects
+/// it), the port the OS picks for the first successful bind is reused
+/// for the remaining addresses, so all listeners share one port. An
+/// address that fails to bind is logged as a warning and skipped. If no
+/// address binds, returns the last bind error with context added, or
+/// `AddrNotAvailable` when there are no addresses.
 async fn bind_addresses(addresses: &[SocketAddr]) -> Result<(Vec<TcpListener>, u16), io::Error> {
     let mut listeners = Vec::with_capacity(addresses.len());
     let mut bound_port = addresses.first().map_or(0, SocketAddr::port);

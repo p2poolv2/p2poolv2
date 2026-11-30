@@ -448,16 +448,15 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     )
     .await
     {
-        Ok((shutdown_tx, _port)) => shutdown_tx,
+        Ok((shutdown_tx, port)) => {
+            info!("API server started on port {port}");
+            shutdown_tx
+        }
         Err(e) => {
             error!("Error starting API server: {e}");
             return Err(ExitCode::FAILURE);
         }
     };
-    info!(
-        "API server started on host {} port {}",
-        config.api.hostname, config.api.port
-    );
 
     let electrum_shutdown = CancellationToken::new();
     let electrum_task = if config.electrum.enabled {
