@@ -120,7 +120,7 @@
     remote_src: true
     owner: root
     group: "{{ p2poolv2_group }}"
-    mode: "0644"
+    mode: "u=rwX,g=rX,o=rX"
   when: p2poolv2_source_needed | bool and not ansible_check_mode
 
 - name: Record installed source commit
