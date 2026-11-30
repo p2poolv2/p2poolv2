@@ -512,7 +512,10 @@ fn default_stats_dir() -> String {
 
 #[derive(Deserialize, Clone)]
 pub struct ApiConfig {
-    /// The hostname for the API server
+    /// The address the API server listens on: an IP literal or a
+    /// hostname. A hostname is resolved at startup and the server
+    /// listens on every address it resolves to. Prefer an IP literal
+    /// in production so the bound addresses do not depend on DNS.
     pub hostname: String,
     /// The port for the API server
     pub port: u16,
@@ -683,8 +686,10 @@ pub struct ForksConfig {
 
 #[allow(dead_code)]
 impl Config {
+    /// Load the config from `path`, apply `P2POOL_` environment overrides,
+    /// and validate values that deserialization alone cannot check.
     pub fn load(path: &str) -> Result<Self, config::ConfigError> {
-        config::Config::builder()
+        let config: Config = config::Config::builder()
             .add_source(config::File::with_name(path))
             // Nesting uses `__` so that a single `_` stays part of a field name.
             // With a single-underscore separator, P2POOL_STORE_PPLNS_TTL_DAYS
@@ -696,7 +701,21 @@ impl Config {
                     .separator("__"),
             )
             .build()?
-            .try_deserialize()
+            .try_deserialize()?;
+        config.validate_api_port()?;
+        Ok(config)
+    }
+
+    /// Reject `api.port = 0`. Port 0 asks the OS for a random port on
+    /// every start, which clients reading this config (the CLI,
+    /// metrics scrapers) cannot find.
+    fn validate_api_port(&self) -> Result<(), config::ConfigError> {
+        if self.api.port == 0 {
+            return Err(config::ConfigError::Message(
+                "api.port must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn with_listen_address(mut self, listen_address: String) -> Self {
@@ -1154,6 +1173,14 @@ mod tests {
         with_var("P2POOL_API_PORT", Some("59999"), || {
             let config = Config::load("../config.sample.toml").unwrap();
             assert_ne!(config.api.port, 59999);
+        });
+    }
+
+    #[test]
+    fn load_rejects_zero_api_port() {
+        with_var("P2POOL_API__PORT", Some("0"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert_eq!(error.to_string(), "api.port must be non-zero");
         });
     }
 

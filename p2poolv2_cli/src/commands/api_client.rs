@@ -5,6 +5,7 @@
 use p2poolv2_lib::auth::build_basic_auth_header;
 use p2poolv2_lib::config::ApiConfig;
 use std::error::Error;
+use std::net::Ipv6Addr;
 
 /// HTTP client wrapper for calling the P2Pool API with optional Basic auth.
 pub struct ApiClient {
@@ -14,9 +15,13 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
-    /// Create a new API client from the API configuration.
+    /// Create a new API client from the API configuration. An IPv6
+    /// literal hostname is wrapped in brackets to form a valid URL.
     pub fn new(api_config: &ApiConfig) -> Self {
-        let base_url = format!("http://{}:{}", api_config.hostname, api_config.port);
+        let base_url = match api_config.hostname.parse::<Ipv6Addr>() {
+            Ok(address) => format!("http://[{address}]:{}", api_config.port),
+            Err(_) => format!("http://{}:{}", api_config.hostname, api_config.port),
+        };
         let auth_header = match (&api_config.auth_user, &api_config.auth_password) {
             (Some(username), Some(password)) => Some(build_basic_auth_header(username, password)),
             _ => None,
@@ -146,6 +151,28 @@ mod tests {
 
         assert_eq!(client.base_url, "http://127.0.0.1:8080");
         assert!(client.auth_header.is_none());
+    }
+
+    #[test]
+    fn test_new_brackets_ipv6_hostname() {
+        let api_config = ApiConfig {
+            hostname: "::1".to_string(),
+            ..make_api_config(8080)
+        };
+        let client = ApiClient::new(&api_config);
+
+        assert_eq!(client.base_url, "http://[::1]:8080");
+    }
+
+    #[test]
+    fn test_new_keeps_dns_hostname_unbracketed() {
+        let api_config = ApiConfig {
+            hostname: "localhost".to_string(),
+            ..make_api_config(8080)
+        };
+        let client = ApiClient::new(&api_config);
+
+        assert_eq!(client.base_url, "http://localhost:8080");
     }
 
     #[test]
