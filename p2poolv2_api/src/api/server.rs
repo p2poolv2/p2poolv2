@@ -193,9 +193,7 @@ pub async fn start_api_server(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = build_router(app_state, app_config);
 
-    let addresses: Vec<SocketAddr> = lookup_host((config.hostname.as_str(), config.port))
-        .await?
-        .collect();
+    let addresses = resolve_addresses(&config.hostname, config.port).await?;
     let (listeners, actual_port) = bind_addresses(&addresses).await?;
 
     //* Fan the single shutdown signal out to every listener.
@@ -212,6 +210,30 @@ pub async fn start_api_server(
     Ok((shutdown_tx, actual_port))
 }
 
+/// Resolve the configured hostname and port to the socket addresses to
+/// bind, in resolver order with duplicates removed.
+///
+/// Resolvers can return the same address more than once (for example
+/// when /etc/hosts lists localhost on two lines); binding it twice
+/// would log a spurious bind failure. A lookup failure is returned with
+/// the hostname and port added, so the operator can tell which
+/// `api.hostname` value failed to resolve.
+async fn resolve_addresses(hostname: &str, port: u16) -> Result<Vec<SocketAddr>, io::Error> {
+    let resolved = lookup_host((hostname, port)).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("API server could not resolve {hostname}:{port}: {error}"),
+        )
+    })?;
+    let mut addresses = Vec::with_capacity(resolved.size_hint().0);
+    for address in resolved {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
+}
+
 /// Bind a listener on each address and return the listeners with their
 /// shared port.
 ///
@@ -221,6 +243,11 @@ pub async fn start_api_server(
 /// address that fails to bind is logged as a warning and skipped. If no
 /// address binds, returns the last bind error with context added, or
 /// `AddrNotAvailable` when there are no addresses.
+///
+/// Serving on a subset of the resolved addresses is intended policy,
+/// matching Bitcoin Core's RPC server: startup succeeds as long as at
+/// least one address binds, and each failed address is reported in the
+/// log.
 async fn bind_addresses(addresses: &[SocketAddr]) -> Result<(Vec<TcpListener>, u16), io::Error> {
     let mut listeners = Vec::with_capacity(addresses.len());
     let mut bound_port = addresses.first().map_or(0, SocketAddr::port);
@@ -267,7 +294,7 @@ async fn serve_listener(
             let _ = stop_receiver.wait_for(|stopped| *stopped).await;
         })
         .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
+        .map_err(|error| ApiError::ServerError(error.to_string()))?;
 
     info!("API server stopped listening on {local_address}");
     Ok(())
