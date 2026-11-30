@@ -151,7 +151,7 @@ mod tests {
     use crate::accounting::payout::simple_pplns::SimplePplnsShare;
     use crate::test_utils::make_test_address;
     use bitcoin::hashes::Hash;
-    use p2poolv2_config::StratumConfig;
+    use p2poolv2_config::{PoolMode, StratumConfig};
 
     #[tokio::test]
     async fn test_accumulate_difficulty_exact_match() {
@@ -843,6 +843,7 @@ mod tests {
 
         // Create config with 5% donation (500 basis points out of 10000)
         let mut stratum_config = StratumConfig::new_for_test_default();
+        stratum_config.mode = PoolMode::Hydrapool;
         stratum_config.donation_address =
             Some("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string());
         stratum_config.donation = Some(500); // 5%
@@ -1034,6 +1035,7 @@ mod tests {
 
         // Create config with 5% donation and 2% fee
         let mut stratum_config = StratumConfig::new_for_test_default();
+        stratum_config.mode = PoolMode::Hydrapool;
         stratum_config.donation_address =
             Some("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string());
         stratum_config.donation = Some(500); // 5%
@@ -1119,6 +1121,7 @@ mod tests {
 
         // Create config with donation
         let mut stratum_config = StratumConfig::new_for_test_default();
+        stratum_config.mode = PoolMode::Hydrapool;
         stratum_config.donation_address =
             Some("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string());
         stratum_config.donation = Some(500); // 5%
@@ -1343,6 +1346,7 @@ mod tests {
 
         // Create config with 100% donation (10000 basis points)
         let mut stratum_config = StratumConfig::new_for_test_default();
+        stratum_config.mode = PoolMode::Hydrapool;
         stratum_config.donation_address =
             Some("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string());
         stratum_config.donation = Some(10000); // 100%

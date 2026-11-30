@@ -92,6 +92,11 @@ pub trait PayoutDistribution {
 /// Maximum donation or fee cut, in basis points (100%).
 pub(crate) const MAX_CUT_BASIS_POINTS: u16 = 10_000;
 
+/// Consensus cap on a share's donation and fee, in basis points (2%). It
+/// bounds each cut and also their sum, so a share finder cannot keep more
+/// than 2% of a found block on top of its PPLNS credit.
+pub(crate) const MAX_DONATION_AND_FEE_BASIS_POINTS: u16 = 200;
+
 /// Appends new output pair to distribution and returns remaining amount
 pub(crate) fn include_address_and_cut(
     distribution: &mut Vec<OutputPair>,

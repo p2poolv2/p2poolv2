@@ -7,7 +7,7 @@ mod bitcoin_block_validation;
 use super::share_block::{MAX_POOL_TARGET, ShareHeader};
 use crate::accounting::OutputPair;
 use crate::accounting::payout::payout_distribution::{
-    MAX_CUT_BASIS_POINTS, append_proportional_distribution, include_address_and_cut,
+    MAX_DONATION_AND_FEE_BASIS_POINTS, append_proportional_distribution, include_address_and_cut,
 };
 #[cfg(test)]
 #[mockall_double::double]
@@ -1041,18 +1041,26 @@ impl DefaultShareValidator {
         }
     }
 
-    /// Donation and fee are basis points, so values above 10_000 exceed 100%
-    /// and cannot be used in payout arithmetic.
+    /// Donation and fee are basis points. Each must be at most
+    /// `MAX_DONATION_AND_FEE_BASIS_POINTS`, and so must their sum, so a share
+    /// finder cannot pay itself more than 2% of a found block through them.
     fn validate_donation_and_fee(share_header: &ShareHeader) -> Result<(), ValidationError> {
         for (field, cut) in [
             ("donation", share_header.donation),
             ("fee", share_header.fee),
         ] {
-            if let Some(value) = cut.filter(|cut| *cut > MAX_CUT_BASIS_POINTS) {
+            if let Some(value) = cut.filter(|cut| *cut > MAX_DONATION_AND_FEE_BASIS_POINTS) {
                 return Err(ValidationError::consensus(format!(
-                    "Share header {field} {value} exceeds {MAX_CUT_BASIS_POINTS} basis points"
+                    "Share header {field} {value} exceeds {MAX_DONATION_AND_FEE_BASIS_POINTS} basis points"
                 )));
             }
+        }
+        let donation = u32::from(share_header.donation.unwrap_or(0));
+        let fee = u32::from(share_header.fee.unwrap_or(0));
+        if donation + fee > u32::from(MAX_DONATION_AND_FEE_BASIS_POINTS) {
+            return Err(ValidationError::consensus(format!(
+                "Share header donation {donation} plus fee {fee} exceeds {MAX_DONATION_AND_FEE_BASIS_POINTS} basis points"
+            )));
         }
         Ok(())
     }
@@ -4023,7 +4031,7 @@ mod tests {
         header.donation_address = Some(crate::test_utils::parse_address_from_string(
             "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
         ));
-        header.donation = Some(10_001);
+        header.donation = Some(201);
         let miner = crate::test_utils::parse_address_from_string(
             "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
         );
@@ -4110,9 +4118,9 @@ mod tests {
             .header;
 
         header.donation_address = Some(donation_address.clone());
-        header.donation = Some(500); // 5%
+        header.donation = Some(100); // 1%
         header.fee_address = Some(fee_address.clone());
-        header.fee = Some(200); // 2%
+        header.fee = Some(100); // 1%
 
         let mut difficulty_map = HashMap::new();
         difficulty_map.insert(address_a.clone(), 1000u128);
@@ -4124,17 +4132,17 @@ mod tests {
         // 3 outputs: donation, fee, miner
         assert_eq!(outputs.len(), 3);
 
-        // Donation: 5% of 10 BTC = 0.5 BTC
+        // Donation: 1% of 10 BTC = 0.1 BTC
         assert_eq!(outputs[0].address, donation_address);
-        assert_eq!(outputs[0].amount, Amount::from_sat(500_000_000));
+        assert_eq!(outputs[0].amount, Amount::from_sat(100_000_000));
 
-        // Fee: 2% of (10 - 0.5) = 2% of 9.5 BTC = 0.19 BTC
+        // Fee: 1% of (10 - 0.1) = 1% of 9.9 BTC = 0.099 BTC
         assert_eq!(outputs[1].address, fee_address);
-        assert_eq!(outputs[1].amount, Amount::from_sat(190_000_000));
+        assert_eq!(outputs[1].amount, Amount::from_sat(99_000_000));
 
-        // Miner gets remainder: 10 - 0.5 - 0.19 = 9.31 BTC
+        // Miner gets remainder: 10 - 0.1 - 0.099 = 9.801 BTC
         assert_eq!(outputs[2].address, address_a);
-        assert_eq!(outputs[2].amount, Amount::from_sat(9_310_000_000));
+        assert_eq!(outputs[2].amount, Amount::from_sat(9_801_000_000));
 
         let total_distributed: Amount = outputs.iter().map(|output| output.amount).sum();
         assert_eq!(total_distributed, Amount::from_sat(total));
@@ -4611,20 +4619,20 @@ mod tests {
         // Total coinbase value = 312_500_000 + 100_000 = 312_600_000
         let total_coinbase_sats: u64 = 312_600_000;
 
-        // Donation: 5% (500 bp)
-        let donation_bp: u16 = 500;
+        // Donation: 1% (100 bp)
+        let donation_bp: u16 = 100;
         let donation_amount = total_coinbase_sats * donation_bp as u64 / 10_000;
-        // Fee: 2% (200 bp) of remainder after donation
-        let fee_bp: u16 = 200;
+        // Fee: 1% (100 bp) of remainder after donation
+        let fee_bp: u16 = 100;
         let after_donation = total_coinbase_sats - donation_amount;
         let fee_amount = after_donation * fee_bp as u64 / 10_000;
         let remaining = after_donation - fee_amount;
 
         // Three miners with difficulties 500, 300, 200 (total 1000).
         // append_proportional_distribution sorts by address string:
-        //   miner_c (bc1q34..): diff 200 -> 58_206_120
-        //   miner_a (bc1qar..): diff 500 -> 145_515_300
-        //   miner_b (bc1qw5..): diff 300 -> remainder = 87_309_180
+        //   miner_c (bc1q34..): diff 200 -> 61_275_852
+        //   miner_a (bc1qar..): diff 500 -> 153_189_630
+        //   miner_b (bc1qw5..): diff 300 -> remainder = 91_913_778
         let miner_c_amount = remaining * 200 / 1000;
         let miner_a_amount = remaining * 500 / 1000;
         let miner_b_amount = remaining - miner_c_amount - miner_a_amount;
@@ -4708,11 +4716,11 @@ mod tests {
         );
 
         // Verify the amounts sum correctly
-        assert_eq!(donation_amount, 15_630_000);
-        assert_eq!(fee_amount, 5_939_400);
-        assert_eq!(miner_c_amount, 58_206_120);
-        assert_eq!(miner_a_amount, 145_515_300);
-        assert_eq!(miner_b_amount, 87_309_180);
+        assert_eq!(donation_amount, 3_126_000);
+        assert_eq!(fee_amount, 3_094_740);
+        assert_eq!(miner_c_amount, 61_275_852);
+        assert_eq!(miner_a_amount, 153_189_630);
+        assert_eq!(miner_b_amount, 91_913_778);
         assert_eq!(
             donation_amount + fee_amount + miner_c_amount + miner_a_amount + miner_b_amount,
             total_coinbase_sats
@@ -4815,32 +4823,67 @@ mod tests {
     #[test]
     fn test_validate_header_on_arrival_rejects_donation_above_maximum() {
         let mut header = TestShareBlockBuilder::new().build().header;
-        header.donation = Some(10_001);
+        header.donation = Some(201);
 
         let error = validator().validate_header_on_arrival(&header).unwrap_err();
 
         assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(error.to_string().contains("donation"));
-        assert!(error.to_string().contains("10000 basis points"));
+        assert!(error.to_string().contains("donation 201"));
+        assert!(error.to_string().contains("200 basis points"));
     }
 
     #[test]
     fn test_validate_header_on_arrival_rejects_fee_above_maximum() {
         let mut header = TestShareBlockBuilder::new().build().header;
-        header.fee = Some(10_001);
+        header.fee = Some(201);
 
         let error = validator().validate_header_on_arrival(&header).unwrap_err();
 
         assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(error.to_string().contains("fee"));
-        assert!(error.to_string().contains("10000 basis points"));
+        assert!(error.to_string().contains("fee 201"));
+        assert!(error.to_string().contains("200 basis points"));
+    }
+
+    #[test]
+    fn test_validate_header_on_arrival_rejects_donation_plus_fee_above_maximum() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = Some(101);
+        header.fee = Some(100);
+
+        let error = validator().validate_header_on_arrival(&header).unwrap_err();
+
+        //* Each cut is within the cap on its own; only the sum exceeds it.
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error
+                .to_string()
+                .contains("donation 101 plus fee 100 exceeds 200 basis points"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_header_on_arrival_does_not_reject_maximum_single_cut() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = Some(200);
+
+        let error = validator().validate_header_on_arrival(&header).unwrap_err();
+
+        //* The synthetic header still fails its target check, which shows the
+        //* cut check accepted a 200 basis point donation with no fee.
+        assert!(
+            error
+                .to_string()
+                .contains("easier than maximum pool target"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
     fn test_validate_header_on_arrival_does_not_reject_maximum_cuts() {
         let mut header = TestShareBlockBuilder::new().build().header;
-        header.donation = Some(10_000);
-        header.fee = Some(10_000);
+        header.donation = Some(100);
+        header.fee = Some(100);
 
         let error = validator().validate_header_on_arrival(&header).unwrap_err();
 
