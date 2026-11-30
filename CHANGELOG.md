@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.19.1] - 2026-11-30
+
+This is a security release. All P2Poolv2 nodes should upgrade.
+
+Nodes on v0.19.0 and earlier accept shares that v0.19.1 rejects, so
+mixed networks can split until operators upgrade.
+
+### Security
+
+- Share validation limits donation and fee to at most 200 basis
+  points (2%) each, and their sum to at most 200 basis points. Earlier
+  versions accepted up to 10000 basis points for each, which let a
+  malicious miner pay the whole block reward to itself through the fee
+  or donation outputs when its share found a bitcoin block. A share
+  header above the limit is now rejected on arrival, before relay.
+
+### Changed
+
+- In P2Poolv2 mode the node refuses to start when the stratum config
+  sets `donation` or `fee` above 200 basis points, or their sum above
+  200 basis points. Hydrapool mode keeps the 10000 basis points limit.
+
 ## [v0.19.0] - 2026-11-29
 
 This release requires Bitcoin Core 29.0 or newer. The node now needs
@@ -1522,7 +1544,8 @@ and existing share chain stores must be cleared.
 
 We used tags like hydrapool.v0.x.0 and we didn't keep a changelog.
 
-[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.1...HEAD
+[v0.19.1]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.0...v0.19.1
 [v0.19.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.18.0...v0.19.0
 [v0.18.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.17.0...v0.18.0
 [v0.17.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.16.3...v0.17.0
