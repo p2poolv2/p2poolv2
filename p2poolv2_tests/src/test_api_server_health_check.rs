@@ -121,8 +121,10 @@ async fn test_api_server_accepts_hostname() -> Result<(), ApiError> {
     .await
     .map_err(|error| ApiError::ServerError(error.to_string()))?;
 
+    // Connect over IPv4 explicitly: where localhost resolves to ::1 first,
+    // this fails unless the server listens on every resolved address.
     let response = Client::new()
-        .get(format!("http://localhost:{actual_port}/health"))
+        .get(format!("http://127.0.0.1:{actual_port}/health"))
         .send()
         .await
         .map_err(|error| ApiError::ServerError(error.to_string()))?;

@@ -512,7 +512,10 @@ fn default_stats_dir() -> String {
 
 #[derive(Deserialize, Clone)]
 pub struct ApiConfig {
-    /// The hostname for the API server
+    /// The address the API server listens on: an IP literal or a
+    /// hostname. A hostname is resolved at startup and the server
+    /// listens on every address it resolves to. Prefer an IP literal
+    /// in production so the bound addresses do not depend on DNS.
     pub hostname: String,
     /// The port for the API server
     pub port: u16,
