@@ -14,7 +14,10 @@ scope.
 `p` = paying share height.
 
 1. **Outputs:** donation cut, then fee cut, then the remainder split over
-   the window by weighted difficulty.
+   the window by weighted difficulty. Donation and fee are basis points
+   from the share header, each at most 200 (2%) and their sum at most
+   200 (`MAX_DONATION_AND_FEE_BASIS_POINTS`). A header above the cap is
+   rejected on arrival, before relay. The cut addresses are not checked.
 2. **Anchor:** the window is walked from the paying share's
    `prev_share_blockhash`, never from a node's tip.
 3. **Maturity:** a share at height `h` is paid only if `h < N` or

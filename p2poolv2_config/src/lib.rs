@@ -66,6 +66,13 @@ pub const MAX_POOL_SIGNATURE_LENGTH: usize = 16;
 /// This crate does not depend on p2poolv2_lib, so the bound is repeated here.
 const MAX_CUT_BASIS_POINTS: u16 = 10_000;
 
+/// Share chain consensus cap on donation and fee, in basis points (2%). It
+/// bounds each cut and their sum. P2Poolv2 peers reject a share above it, so a
+/// P2Poolv2 node refuses to start with a config that would produce one.
+///
+/// This crate does not depend on p2poolv2_lib, so the bound is repeated here.
+const MAX_SHARE_CHAIN_DONATION_AND_FEE_BASIS_POINTS: u16 = 200;
+
 /// Pool operating mode.
 ///
 /// P2Poolv2 mode runs the full share chain with ASERT difficulty and
@@ -162,7 +169,30 @@ pub struct StratumConfig<State = Raw> {
 }
 
 impl StratumConfig<Raw> {
-    /// Parse and validate addresses, converting from Raw to Parsed state
+    /// Reject a donation or fee, or their sum, above the share chain cap.
+    fn validate_share_chain_donation_and_fee(&self) -> Result<(), ConfigError> {
+        let donation = self.donation.unwrap_or(0);
+        let fee = self.fee.unwrap_or(0);
+        if donation > MAX_SHARE_CHAIN_DONATION_AND_FEE_BASIS_POINTS
+            || fee > MAX_SHARE_CHAIN_DONATION_AND_FEE_BASIS_POINTS
+            || u32::from(donation) + u32::from(fee)
+                > u32::from(MAX_SHARE_CHAIN_DONATION_AND_FEE_BASIS_POINTS)
+        {
+            return Err(ConfigError {
+                message: format!(
+                    "donation {donation} and fee {fee} must each be at most \
+                     {MAX_SHARE_CHAIN_DONATION_AND_FEE_BASIS_POINTS} basis points, and so must \
+                     their sum, in p2poolv2 mode"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Parse and validate addresses, converting from Raw to Parsed state.
+    ///
+    /// Donation and fee are bounded at 10000 basis points in every mode, and
+    /// in P2Poolv2 mode each and their sum at the share chain cap of 200.
     pub fn parse(self) -> Result<StratumConfig<Parsed>, ConfigError> {
         if self.pool_signature.clone().unwrap_or("".to_string()).len() > MAX_POOL_SIGNATURE_LENGTH {
             return Err(ConfigError {
@@ -187,6 +217,10 @@ impl StratumConfig<Raw> {
                     "fee {fee} must be in the range 0..={MAX_CUT_BASIS_POINTS} basis points"
                 ),
             });
+        }
+
+        if self.mode == PoolMode::P2poolv2 {
+            self.validate_share_chain_donation_and_fee()?;
         }
 
         if self.donation_address.is_some() != self.donation.is_some() {
@@ -1388,8 +1422,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_succeeds_with_maximum_donation_and_fee() {
+    fn test_parse_succeeds_with_maximum_donation_and_fee_in_hydrapool_mode() {
         let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::Hydrapool;
         config.donation_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
         config.donation = Some(10_000);
         config.fee_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
@@ -1399,6 +1434,83 @@ mod tests {
 
         assert_eq!(parsed.donation, Some(10_000));
         assert_eq!(parsed.fee, Some(10_000));
+    }
+
+    #[test]
+    fn test_parse_fails_donation_above_share_chain_cap_in_p2poolv2_mode() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::P2poolv2;
+        config.donation_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.donation = Some(201);
+
+        let error = config.parse().unwrap_err();
+
+        assert!(
+            error.message.contains("donation 201") && error.message.contains("200 basis points"),
+            "unexpected message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_parse_fails_fee_above_share_chain_cap_in_p2poolv2_mode() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::P2poolv2;
+        config.fee_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.fee = Some(201);
+
+        let error = config.parse().unwrap_err();
+
+        assert!(
+            error.message.contains("fee 201") && error.message.contains("200 basis points"),
+            "unexpected message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_parse_fails_donation_plus_fee_above_share_chain_cap_in_p2poolv2_mode() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::P2poolv2;
+        config.donation_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.donation = Some(101);
+        config.fee_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.fee = Some(100);
+
+        let error = config.parse().unwrap_err();
+
+        assert!(
+            error.message.contains("donation 101 and fee 100"),
+            "unexpected message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_parse_succeeds_with_donation_plus_fee_at_share_chain_cap_in_p2poolv2_mode() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::P2poolv2;
+        config.donation_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.donation = Some(100);
+        config.fee_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.fee = Some(100);
+
+        let parsed = config.parse().unwrap();
+
+        assert_eq!(parsed.donation, Some(100));
+        assert_eq!(parsed.fee, Some(100));
+    }
+
+    #[test]
+    fn test_parse_succeeds_with_single_cut_at_share_chain_cap_in_p2poolv2_mode() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        config.mode = PoolMode::P2poolv2;
+        config.fee_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
+        config.fee = Some(200);
+
+        let parsed = config.parse().unwrap();
+
+        assert_eq!(parsed.fee, Some(200));
     }
 
     #[test]
