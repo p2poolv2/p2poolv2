@@ -7,9 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.19.0] - 2026-11-29
+
+This release requires Bitcoin Core 29.0 or newer. The node now needs
+bitcoin with `blockreservedweight` config option so the node's
+coinbase fits in a block (see the README).
+
+On first start the node migrates its store to schema version 2, which
+indexes transactions by wtxid. The migration runs automatically and
+cannot be undone. v0.18.0 and earlier do not check the schema version
+and misread a migrated store, so do not downgrade onto it; start an
+earlier version from a fresh data directory. 
+
+P2P messages are unchanged on the wire for nodes on earlier versions,
+so nodes don't all have to upgrade at the same time.
+
 ### Added
 
 - Testnet5 DNS seed `seed.p2pool.testnet5.roose.io`.
+- `/found_blocks` API endpoint listing the bitcoin blocks found by the
+  pool. It has a `num` parameter (default 10, at most 100). A new a
+  found blocks panel on the API dashboard.
+- Node has support for fork activation now. No fork is included in
+  this release, but we have the groundwork for it. Fork heights are
+  hard coded, and new `[forks]` config section overrides those fork
+  heights for development or private networks. The node logs a warning
+  for each override to let the operator know they are on a custom
+  network.
+- Store schema versioning and automatic migrations in
+  `Store::new`. The CLI `db version` command reports the schema
+  version, and a CLI binary that is too old for a store asks user to
+  point to a matching version of store instead of downgrading the
+  store.
+- P2P request-response protocol versioning. Nodes offer protocol
+  `1.1.0` and `1.0.0` and negotiate through libp2p. This is then used
+  to handle dense height sync changes.
+- Add metric `stale_shares_dropped_total` and a Grafana node dashboard
+  panel. The metric counts found shares dropped because if they are
+  too stale to ever become uncles. The chain can privately grow on
+  such blocks and once it has more weight than main chain, all nodes
+  will reorg.
+- New grafana table listing every coinbase output instead of limiting to
+  top 25.
+- The store directory is logged at startup to help developers.x
+- `docs/testnet5.md` explains how to get a `tp2pool1...` share chain
+  address.
 
 ### Changed
 
@@ -24,22 +66,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds instead of a formatted UTC string, and `shares --dot` and
   `candidates --dot` labels show unix seconds instead of `HH:MM:SS`.
 - The node shuts down when bitcoind requires a rule P2Poolv2 does not
-  implement, and logs an error naming the rule, instead of building blocks
-  that may be invalid or leaving miners on the last template that passed.
-  This covers bitcoind rejecting the `getblocktemplate` request parameters
+  implement, and logs an error naming the rule. This prevents nodes
+  hashing on blocks that may be invalid..  This covers bitcoind
+  rejecting the `getblocktemplate` request parameters
   (`RPC_INVALID_PARAMETER`, which Bitcoin Core returns when an active
-  deployment needs an undeclared rule), and a template that marks such a
-  rule required (`!` prefix).
+  deployment needs an undeclared rule), and a template that marks such
+  a rule required (`!` prefix).
 - The bitcoind RPC client reports a JSON-RPC error carried in a non-200
   HTTP reply as an RPC error with bitcoind's code and message, instead of
   an HTTP error holding the raw body.
 - Stratum rejects a share whose extranonce2 is not the 8 bytes announced in
-  `mining.subscribe`, and a coinbase with bytes left over after decoding.
-  The miner can no longer shift the coinbase's BIP54 nSequence and nLockTime.
+  `mining.subscribe`.
+- Stratum rejects coinbases reconstructed from `mining.submit` that
+  result in bytes left over after decoding.  The miner can no longer
+  shift the coinbase's BIP54 nSequence and nLockTime.
+- The node requires Bitcoin Core 29.0 or newer and exits at startup with the
+  required version otherwise. Each block template is checked for room for
+  the coinbase the node builds; if it leaves too little, the node logs that
+  `blockreservedweight` must be raised and shuts down, instead of handing out
+  work for blocks that would be rejected. The sample bitcoind configs set
+  `blockreservedweight=104000`.
+- Transactions and their inputs are stored by wtxid instead of txid. The
+  txid index is kept for Electrum and for serving blocks to syncing peers.
+- A share found on work whose base is more than the maximum uncle depth below
+  the mining base is dropped instead of stored as an orphan, since no later
+  share can reference it. A share that meets bitcoin difficulty is still kept
+  and relayed.
+- Stratum sends new work whenever the mining base moves, including when this
+  node's own shares become valid ahead of the confirmed tip, instead of only
+  when the confirmed tip catches up with the candidate tip.
+- A difficulty set with `d=` in the stratum password is no longer replaced
+  by a lower `mining.suggest_difficulty` from the miner.
+- Header sync continues through heights holding many shares instead of
+  refusing to serve or fetch them.
+- The stratum first share timeout log names the remote address, and the
+  notify JSON is logged at debug level.
 
 ### Removed
 
 - The `chrono` dependency, which is unmaintained (RUSTSEC-2026-0543).
+
+### Fixed
+
+- A network partition healing no longer slows down or stalls the share chain.
+  A block already validated is not validated or relayed again, organising a
+  long fork rooted deep in the confirmed chain is much faster, a candidate
+  chain change is never lost when the organise channel is full, header sync
+  organises a newly forked candidate chain, and a candidate fork below the
+  confirmed tip is revalidated on restart.
+- Coinbases shaped txs are checked to be allowed only at index 0.
+- A store error while answering `getshareheaders` no longer sends an empty
+  reply that the peer reads as the end of headers.
+- An extreme difficulty no longer overflows payout distribution or a miner's
+  unaccounted share count; both are checked, and the share count caps at
+  `u64::MAX` with a warning.
+- The Grafana coinbase pie chart shows the top 25 outputs, rather than the
+  first 25 in output order.
+- The CLI `db version` command works on a migrated store.
+- A read-only store open, as used by the CLI, refuses a store with column
+  families the binary does not know instead of deleting them on close.
+
+### Security
+
+- Share header timestamps more than 120 seconds in the future are rejected
+  on header arrival, not only during block validation, so they cannot stall
+  sync or distort ASERT.
+- Donation and fee above 10000 basis points are rejected in share headers,
+  in expected coinbase outputs and in the stratum config, instead of
+  underflowing the payout split and panicking.
+- Indexing transactions by wtxid stops a transaction with a different
+  witness from overwriting a stored block's transaction data.
+- Updated `libz` and `url` for cargo-deny advisories (RUSTSEC-2026-0592).
+- Updated `curve25519-dalek` to 5.1.0 for an AVX-512 scalar
+  multiplication bug (RUSTSEC-2026-0620).
 
 ## [v0.18.0] - 2026-11-14
 
@@ -1423,7 +1522,8 @@ and existing share chain stores must be cleared.
 
 We used tags like hydrapool.v0.x.0 and we didn't keep a changelog.
 
-[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.0...HEAD
+[v0.19.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.18.0...v0.19.0
 [v0.18.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.17.0...v0.18.0
 [v0.17.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.16.3...v0.17.0
 [v0.16.3]: https://github.com/p2poolv2/p2poolv2/compare/v0.16.2...v0.16.3
