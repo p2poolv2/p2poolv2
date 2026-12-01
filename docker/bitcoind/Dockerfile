@@ -74,7 +74,7 @@ EXPOSE 38332 38333
 EXPOSE 48332 48333
 
 # Ports for testnet5
-EXPOSE 18532 18533
+EXPOSE 18352 18353
 
 COPY signet/bitcoin-signet.conf /etc/bitcoin/
 COPY testnet4/bitcoin-testnet4.conf /etc/bitcoin/

@@ -15,7 +15,7 @@ case "$NETWORK" in
     ADDR="tb1q0afww6y0kgl4tyjjyv6xlttvfwdfqxvrfzz35f"
     ;;
   testnet5)
-    RPC_PORT=18532
+    RPC_PORT=18352
     ADDR="tb1q0afww6y0kgl4tyjjyv6xlttvfwdfqxvrfzz35f"
     ;;
   *)
