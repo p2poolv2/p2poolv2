@@ -8,6 +8,9 @@ services:
     image: p2poolv2/bitcoind:latest
     build:
       context: bitcoind
+      args:
+        - BITCOIN_REPO
+        - BITCOIN_REF
     volumes:
       - bitcoin_data:/data
     ports:
@@ -29,6 +32,9 @@ services:
   bitcoin-bootstrap:
     build:
       context: bitcoind
+      args:
+        - BITCOIN_REPO
+        - BITCOIN_REF
     depends_on:
       bitcoind:
         condition: service_started

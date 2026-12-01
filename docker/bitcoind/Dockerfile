@@ -19,8 +19,14 @@ RUN apk add --no-cache \
     capnproto \
     capnproto-dev
 
-# Clone the latest testnet5 from the branch in PR#35861 on core
-ADD --keep-git-dir=true https://github.com/fjahr/bitcoin.git#2026-07-t5-draft /bitcoin
+# Bitcoin Core source to build. Defaults to the latest release, which
+# supports signet and testnet4. Testnet5 needs an unreleased build:
+# override both at build time, e.g. with the branch from PR#35861 on core:
+#   BITCOIN_REPO=https://github.com/fjahr/bitcoin.git
+#   BITCOIN_REF=2026-07-t5-draft
+ARG BITCOIN_REPO=https://github.com/bitcoin/bitcoin.git
+ARG BITCOIN_REF=v30.2
+ADD --keep-git-dir=true ${BITCOIN_REPO}#${BITCOIN_REF} /bitcoin
 
 # Build Bitcoin Core
 WORKDIR /bitcoin
