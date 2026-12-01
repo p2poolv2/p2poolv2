@@ -25,6 +25,7 @@ RUN apk add --no-cache \
 #   BITCOIN_REPO=https://github.com/fjahr/bitcoin.git
 #   BITCOIN_REF=2026-07-t5-draft
 ARG BITCOIN_REPO=https://github.com/bitcoin/bitcoin.git
+# Keep in sync with the image tag default in docker-compose.yml.
 ARG BITCOIN_REF=v30.2
 ADD --keep-git-dir=true ${BITCOIN_REPO}#${BITCOIN_REF} /bitcoin
 
