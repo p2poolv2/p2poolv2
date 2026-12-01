@@ -5,9 +5,17 @@ name: p2poolv2
 
 services:
   bitcoind:
-    image: p2poolv2/bitcoind:latest
+    # Tagged by Core source, so switching NETWORK between sources reuses an
+    # already built image. v30.2 must match the BITCOIN_REF default in
+    # bitcoind/Dockerfile. The image is only ever built locally: never pull
+    # a same-named image from a registry, build it when the tag is missing.
+    image: p2poolv2/bitcoind:${BITCOIN_REF:-v30.2}
+    pull_policy: never
     build:
       context: bitcoind
+      args:
+        - BITCOIN_REPO
+        - BITCOIN_REF
     volumes:
       - bitcoin_data:/data
     ports:
@@ -27,8 +35,13 @@ services:
         max-file: "3"
 
   bitcoin-bootstrap:
+    image: p2poolv2/bitcoind:${BITCOIN_REF:-v30.2}
+    pull_policy: never
     build:
       context: bitcoind
+      args:
+        - BITCOIN_REPO
+        - BITCOIN_REF
     depends_on:
       bitcoind:
         condition: service_started

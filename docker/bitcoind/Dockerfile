@@ -19,8 +19,15 @@ RUN apk add --no-cache \
     capnproto \
     capnproto-dev
 
-# Clone the latest release from Bitcoin Core repository
-RUN git clone --depth 1 --branch v30.2 https://github.com/bitcoin/bitcoin.git /bitcoin
+# Bitcoin Core source to build. Defaults to the latest release, which
+# supports signet and testnet4. Testnet5 needs an unreleased build:
+# override both at build time, e.g. with the branch from PR#35861 on core:
+#   BITCOIN_REPO=https://github.com/fjahr/bitcoin.git
+#   BITCOIN_REF=2026-07-t5-draft
+ARG BITCOIN_REPO=https://github.com/bitcoin/bitcoin.git
+# Keep in sync with the image tag default in docker-compose.yml.
+ARG BITCOIN_REF=v30.2
+ADD --keep-git-dir=true ${BITCOIN_REPO}#${BITCOIN_REF} /bitcoin
 
 # Build Bitcoin Core
 WORKDIR /bitcoin
@@ -53,7 +60,8 @@ RUN apk add --no-cache \
     libzmq \
     libstdc++ \
     sqlite-libs \
-    python3
+    python3 \
+    capnproto
 
 # Create bitcoin user
 RUN adduser -S bitcoin
@@ -72,8 +80,12 @@ EXPOSE 38332 38333
 # Ports for testnet4
 EXPOSE 48332 48333
 
+# Ports for testnet5
+EXPOSE 18352 18353
+
 COPY signet/bitcoin-signet.conf /etc/bitcoin/
 COPY testnet4/bitcoin-testnet4.conf /etc/bitcoin/
+COPY testnet5/bitcoin-testnet5.conf /etc/bitcoin/
 COPY bcli /usr/local/bin/
 COPY bootstrap.sh /usr/local/bin/
 

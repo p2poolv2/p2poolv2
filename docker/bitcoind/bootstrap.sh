@@ -10,9 +10,9 @@ case "$NETWORK" in
     RPC_PORT=38332
     ADDR="tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
     ;;
-  testnet4)
-    RPC_PORT=48332
-    ADDR="tb1q0afww6y0kgl4tyjjyv6xlttvfwdfqxvrfzz35f"
+  testnet4|testnet5)
+    echo "Nothing to bootstrap on $NETWORK. Bitcoind syncs from peers."
+    exit 0
     ;;
   *)
     echo "Unsupported network: $NETWORK"

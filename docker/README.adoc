@@ -11,6 +11,85 @@ $EDITOR .env
 
 Edit the .env file for your choice of p2poolv2 ports etc.
 
+== Choosing a network
+
+`NETWORK` in `.env` picks the chain for both bitcoind and p2poolv2.
+The compose stack supports `signet`, `testnet4` and `testnet5`.
+
+Set the bitcoind ports in `.env` to match `NETWORK`, otherwise
+compose publishes the wrong ports:
+
+[cols="1,1,1,2"]
+|===
+|NETWORK |BTC_RPC_PORT |BTC_P2P_PORT |Bitcoin Core source
+
+|signet
+|38332
+|38333
+|latest release (default)
+
+|testnet4
+|48332
+|48333
+|latest release (default)
+
+|testnet5
+|18352
+|18353
+|unreleased, see below
+|===
+
+p2poolv2 runs with host networking, so it reaches bitcoind at
+`127.0.0.1:<BTC_RPC_PORT>`. Point it there with
+`P2POOL_BITCOINRPC__URL` in `.env`, for example
+`P2POOL_BITCOINRPC__URL=http://127.0.0.1:18352` for testnet5.
+
+=== Signet
+
+The sample `.env` defaults to signet. The `bitcoin-bootstrap` service
+mines the first 32 blocks so you can start mining straight away. On
+testnet4 and testnet5 bitcoind syncs from peers instead, and
+bootstrap exits without doing anything.
+
+=== Testnet5
+
+No Bitcoin Core release supports testnet5 yet. Build bitcoind from
+the branch in https://github.com/bitcoin/bitcoin/pull/35861[PR#35861]
+by setting these in `.env`:
+
+[,shell]
+----
+NETWORK=testnet5
+BTC_RPC_PORT=18352
+BTC_P2P_PORT=18353
+BITCOIN_REPO=https://github.com/fjahr/bitcoin.git
+BITCOIN_REF=2026-07-t5-draft
+P2POOL_BITCOINRPC__URL=http://127.0.0.1:18352
+----
+
+=== Switching networks
+
+The bitcoind image is tagged by its Bitcoin Core source,
+`p2poolv2/bitcoind:<BITCOIN_REF>`. Signet and testnet4 share the
+`v30.2` image. The first `docker compose up` for a source builds its
+image, which compiles Bitcoin Core and takes a while. After that,
+switching `NETWORK` and `BITCOIN_REF` reuses the image that is
+already built. Each network keeps its own directory in the bitcoind
+data volume, so switching back does not resync.
+
+A branch name as `BITCOIN_REF` does not move with the branch. To
+pick up new commits on it, rebuild:
+
+[,shell]
+----
+docker compose build bitcoind
+----
+
+If you set `NETWORK=testnet5` but leave `BITCOIN_REF` unset, the
+release bitcoind ignores the testnet5 settings and starts syncing
+mainnet. Check with `docker compose logs bitcoind` that the chain is
+the one you expect.
+
 == Start your local p2pool node
 
 [,shell]
