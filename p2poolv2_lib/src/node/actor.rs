@@ -52,7 +52,6 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info};
@@ -327,6 +326,9 @@ struct NodeActor {
     /// Confirmed tip seen at the last sync-retry tick (seeded when the loop
     /// starts). The retry is skipped while the confirmed tip keeps moving.
     last_retry_confirmed_tip: Option<BlockHash>,
+    /// Peer asked at the previous stale-tip retry, so the next retry asks a
+    /// different peer.
+    last_sync_retry_peer: Option<libp2p::PeerId>,
 }
 
 impl NodeActor {
@@ -501,6 +503,7 @@ impl NodeActor {
                 workers,
                 worker_names,
                 last_retry_confirmed_tip: None,
+                last_sync_retry_peer: None,
             },
             stopping_rx,
         ))
@@ -793,12 +796,8 @@ impl NodeActor {
         }
 
         let peers = self.node.connected_peers();
-        if !peers.is_empty() {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as usize;
-            let peer_id = peers[now_secs % peers.len()];
+        if let Some(peer_id) = next_sync_retry_peer(&peers, self.last_sync_retry_peer) {
+            self.last_sync_retry_peer = Some(peer_id);
             info!("Chain tip stale, sending getheaders to peer {peer_id}");
             match build_getheaders_message(&self.chain_store_handle, 0) {
                 Ok(getheaders_request) => {
@@ -815,6 +814,25 @@ impl NodeActor {
 /// to compare against, so it is not progress and the sync retry still fires.
 fn confirmed_tip_progressed(last_seen: Option<BlockHash>, current: BlockHash) -> bool {
     last_seen.is_some_and(|seen| seen != current)
+}
+
+/// Select the next connected peer for stale-tip recovery.
+///
+/// Peers are ordered by id and selection moves to the first peer after the
+/// previous one, wrapping around. This keeps rotation stable as peers connect
+/// and disconnect.
+fn next_sync_retry_peer(
+    peers: &[libp2p::PeerId],
+    last: Option<libp2p::PeerId>,
+) -> Option<libp2p::PeerId> {
+    let mut sorted = peers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let next = match last {
+        Some(last) => sorted.iter().find(|peer| **peer > last).or(sorted.first()),
+        None => sorted.first(),
+    };
+    next.copied()
 }
 
 #[cfg(test)]
@@ -911,5 +929,104 @@ mod tests {
             BlockHash::from_str("00000000a3bbe4fd1da16a29dbdaba01cc35d6fc74ee17f794cf3aab94f7aaa0")
                 .unwrap();
         assert!(!confirmed_tip_progressed(None, tip));
+    }
+
+    #[test]
+    fn test_sync_retry_asks_every_peer_when_count_divides_interval() {
+        let peer_a = libp2p::PeerId::random();
+        let peer_b = libp2p::PeerId::random();
+        let peer_c = libp2p::PeerId::random();
+        let peer_d = libp2p::PeerId::random();
+        let mut peers = vec![peer_a, peer_b, peer_c, peer_d];
+        peers.sort_unstable();
+
+        let first = next_sync_retry_peer(&peers, None).unwrap();
+        let second = next_sync_retry_peer(&peers, Some(first)).unwrap();
+        let third = next_sync_retry_peer(&peers, Some(second)).unwrap();
+        let fourth = next_sync_retry_peer(&peers, Some(third)).unwrap();
+
+        assert_eq!(first, peers[0]);
+        assert_eq!(second, peers[1]);
+        assert_eq!(third, peers[2]);
+        assert_eq!(fourth, peers[3]);
+        assert_eq!(next_sync_retry_peer(&peers, Some(fourth)), Some(first));
+    }
+
+    #[test]
+    fn test_sync_retry_asks_all_eight_peers() {
+        let peer_a = libp2p::PeerId::random();
+        let peer_b = libp2p::PeerId::random();
+        let peer_c = libp2p::PeerId::random();
+        let peer_d = libp2p::PeerId::random();
+        let peer_e = libp2p::PeerId::random();
+        let peer_f = libp2p::PeerId::random();
+        let peer_g = libp2p::PeerId::random();
+        let peer_h = libp2p::PeerId::random();
+        let mut peers = vec![
+            peer_a, peer_b, peer_c, peer_d, peer_e, peer_f, peer_g, peer_h,
+        ];
+        peers.sort_unstable();
+
+        let first = next_sync_retry_peer(&peers, None).unwrap();
+        let second = next_sync_retry_peer(&peers, Some(first)).unwrap();
+        let third = next_sync_retry_peer(&peers, Some(second)).unwrap();
+        let fourth = next_sync_retry_peer(&peers, Some(third)).unwrap();
+        let fifth = next_sync_retry_peer(&peers, Some(fourth)).unwrap();
+        let sixth = next_sync_retry_peer(&peers, Some(fifth)).unwrap();
+        let seventh = next_sync_retry_peer(&peers, Some(sixth)).unwrap();
+        let eighth = next_sync_retry_peer(&peers, Some(seventh)).unwrap();
+
+        assert_eq!(first, peers[0]);
+        assert_eq!(second, peers[1]);
+        assert_eq!(third, peers[2]);
+        assert_eq!(fourth, peers[3]);
+        assert_eq!(fifth, peers[4]);
+        assert_eq!(sixth, peers[5]);
+        assert_eq!(seventh, peers[6]);
+        assert_eq!(eighth, peers[7]);
+        assert_eq!(next_sync_retry_peer(&peers, Some(eighth)), Some(first));
+    }
+
+    #[test]
+    fn test_sync_retry_returns_none_without_peers() {
+        assert_eq!(next_sync_retry_peer(&[], None), None);
+    }
+
+    #[test]
+    fn test_sync_retry_continues_after_last_peer_disconnects() {
+        let peer_a = libp2p::PeerId::random();
+        let peer_b = libp2p::PeerId::random();
+        let peer_c = libp2p::PeerId::random();
+        let peer_d = libp2p::PeerId::random();
+        let mut peers = vec![peer_a, peer_b, peer_c, peer_d];
+        peers.sort_unstable();
+        let disconnected = peers.remove(1);
+
+        assert_eq!(
+            next_sync_retry_peer(&peers, Some(disconnected)),
+            Some(peers[1])
+        );
+    }
+
+    #[test]
+    fn test_sync_retry_wraps_to_first_peer() {
+        let peer_a = libp2p::PeerId::random();
+        let peer_b = libp2p::PeerId::random();
+        let peer_c = libp2p::PeerId::random();
+        let mut peers = vec![peer_a, peer_b, peer_c];
+        peers.sort_unstable();
+
+        assert_eq!(
+            next_sync_retry_peer(&peers, peers.last().copied()),
+            Some(peers[0])
+        );
+    }
+
+    #[test]
+    fn test_sync_retry_single_peer() {
+        let peer = libp2p::PeerId::random();
+
+        assert_eq!(next_sync_retry_peer(&[peer], None), Some(peer));
+        assert_eq!(next_sync_retry_peer(&[peer], Some(peer)), Some(peer));
     }
 }
