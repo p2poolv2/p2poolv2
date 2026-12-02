@@ -376,11 +376,15 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         stratum_config.tls_cert_path.as_deref(),
         stratum_config.tls_key_path.as_deref(),
     ) {
-        (Some(port), Some(cert_path), Some(key_path)) => Some(StratumTlsConfig {
-            port,
-            cert_path: PathBuf::from(cert_path),
-            key_path: PathBuf::from(key_path),
-        }),
+        (Some(port), Some(cert_path), Some(key_path)) => {
+            match StratumTlsConfig::load(port, PathBuf::from(cert_path), PathBuf::from(key_path)) {
+                Ok(tls_config) => Some(tls_config),
+                Err(error) => {
+                    error!("Failed to load the stratum TLS certificate: {error}");
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        }
         (None, None, None) => None,
         _ => {
             error!("TLS listener needs tls_port, tls_cert_path and tls_key_path");

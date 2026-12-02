@@ -22,7 +22,7 @@ use crate::stratum::session::Session;
 use crate::stratum::session_timeout::{self, check_session_timeouts};
 use crate::stratum::tls::{
     CERTIFICATE_RELOAD_INTERVAL, StratumTlsConfig, TLS_HANDSHAKE_TIMEOUT, build_tls_acceptor,
-    certificate_file_stamps, complete_handshake, load_certified_key, spawn_certificate_reloader,
+    complete_handshake, spawn_certificate_reloader,
 };
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
 use crate::stratum::work::tracker::JobTracker;
@@ -453,27 +453,21 @@ struct TlsReadyConnection {
     permit: OwnedSemaphorePermit,
 }
 
-/// Load the certificate, start the reloader and bind the TLS listener.
+/// Start the reloader and bind the TLS listener.
 ///
-/// Fails closed: a configured TLS listener whose certificate cannot be loaded
-/// stops the server instead of falling back to plain stratum.
+/// The certificate was already loaded by [`StratumTlsConfig::load`] when the
+/// node started, so a bad certificate never gets this far. Fails closed: a
+/// listener that cannot be built or bound stops the server instead of
+/// falling back to plain stratum.
 async fn start_tls_listener(
     tls_settings: &StratumTlsConfig,
     hostname: &str,
 ) -> Result<(TcpListener, TlsAcceptor), Box<dyn std::error::Error + Send>> {
-    let initial_stamps = certificate_file_stamps(&tls_settings.cert_path, &tls_settings.key_path);
-    let initial_key = load_certified_key(&tls_settings.cert_path, &tls_settings.key_path).map_err(
-        |error| -> Box<dyn std::error::Error + Send> {
-            Box::new(std::io::Error::other(format!(
-                "Failed to load the TLS certificate: {error}"
-            )))
-        },
-    )?;
     let current_key = spawn_certificate_reloader(
         tls_settings.cert_path.clone(),
         tls_settings.key_path.clone(),
-        initial_stamps,
-        initial_key,
+        tls_settings.initial_timestamps.clone(),
+        tls_settings.initial_key.clone(),
         CERTIFICATE_RELOAD_INTERVAL,
     );
     let tls_acceptor =

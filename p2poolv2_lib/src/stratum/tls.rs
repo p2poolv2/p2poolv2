@@ -55,7 +55,10 @@ impl std::fmt::Display for TlsError {
     }
 }
 
-/// Settings for the optional TLS stratum listener.
+/// Settings for the optional TLS stratum listener, with the certificate loaded.
+///
+/// Built with [`StratumTlsConfig::load`] when the node starts, so a missing or
+/// mismatched certificate stops the node before it waits for chain sync.
 #[derive(Debug, Clone)]
 pub struct StratumTlsConfig {
     /// The port the TLS listener binds to. Must differ from the plain port.
@@ -64,6 +67,30 @@ pub struct StratumTlsConfig {
     pub cert_path: PathBuf,
     /// PEM private key, for example a Let's Encrypt `privkey.pem`.
     pub key_path: PathBuf,
+    /// The certificate and key read at startup, served until the first reload.
+    pub(crate) initial_key: Arc<CertifiedKey>,
+    /// File stamps recorded before `initial_key` was read, handed to the
+    /// reloader so a renewal that lands after startup is still loaded.
+    pub(crate) initial_timestamps: CertificateFileStamps,
+}
+
+impl StratumTlsConfig {
+    /// Read and check the certificate pair for the TLS listener.
+    ///
+    /// The stamps are recorded before the key is read, so a renewal that lands
+    /// in between differs from them and is picked up by the reloader. The
+    /// error names the file and the reason.
+    pub fn load(port: u16, cert_path: PathBuf, key_path: PathBuf) -> Result<Self, TlsError> {
+        let initial_stamps = certificate_file_stamps(&cert_path, &key_path);
+        let initial_key = load_certified_key(&cert_path, &key_path)?;
+        Ok(Self {
+            port,
+            cert_path,
+            key_path,
+            initial_key,
+            initial_timestamps: initial_stamps,
+        })
+    }
 }
 
 /// Read the PEM certificate chain and private key and check that they match.
@@ -403,6 +430,37 @@ mod tests {
             error.message.contains("missing.pem"),
             "unexpected message: {}",
             error.message
+        );
+    }
+
+    #[test]
+    fn stratum_tls_config_load_rejects_a_missing_key_file_with_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (cert_path, _, _) =
+            write_certificate_pair(directory.path(), vec!["localhost".to_string()], "a");
+        let missing_key_path = directory.path().join("missing.key");
+
+        let error = StratumTlsConfig::load(3334, cert_path, missing_key_path).unwrap_err();
+
+        assert!(
+            error.message.contains("missing.key"),
+            "unexpected message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn stratum_tls_config_load_keeps_the_loaded_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let (cert_path, key_path, certificate_der) =
+            write_certificate_pair(directory.path(), vec!["localhost".to_string()], "a");
+
+        let config = StratumTlsConfig::load(3334, cert_path, key_path).unwrap();
+
+        assert_eq!(config.port, 3334);
+        assert_eq!(
+            config.initial_key.cert[0].as_ref(),
+            certificate_der.as_slice()
         );
     }
 
