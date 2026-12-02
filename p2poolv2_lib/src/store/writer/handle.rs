@@ -16,7 +16,7 @@ use crate::store::found_block::{FoundBlock, LatestFoundBlocks};
 use crate::store::prune_blocks::PruneStats;
 use crate::store::stored_user::StoredUser;
 use crate::store::transaction_store::PrevoutCheck;
-use bitcoin::{BlockHash, TxMerkleNode, Work};
+use bitcoin::{BlockHash, TxMerkleNode, Txid, Work};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -107,6 +107,13 @@ impl StoreHandle {
     /// Get a share from the store.
     pub fn get_share(&self, blockhash: &BlockHash) -> Option<ShareBlock> {
         self.store.get_share(blockhash)
+    }
+
+    /// The txids of a share's sharechain transactions in block order, read
+    /// from the `BlockTxids` CF alone. Empty when the share's body is not
+    /// stored, as for a share below the prune target.
+    pub fn get_block_txids(&self, blockhash: &BlockHash) -> Result<Vec<Txid>, StoreError> {
+        Ok(self.store.get_block_transaction_ids(blockhash)?.txids())
     }
 
     /// Get the share at the current chain tip.
@@ -427,6 +434,7 @@ mockall::mock! {
         // Direct reads
         pub fn share_block_exists(&self, blockhash: &BlockHash) -> bool;
         pub fn get_share(&self, blockhash: &BlockHash) -> Option<ShareBlock>;
+        pub fn get_block_txids(&self, blockhash: &BlockHash) -> Result<Vec<Txid>, StoreError>;
         pub fn get_share_at_tip(&self) -> Option<ShareBlock>;
         pub fn get_share_headers(&self, blockhashes: &[BlockHash]) -> Result<Vec<(BlockHash, ShareHeader)>, StoreError>;
         pub fn get_share_header(&self, blockhash: &BlockHash) -> Result<Option<ShareHeader>, StoreError>;
