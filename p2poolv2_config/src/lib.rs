@@ -459,7 +459,7 @@ impl Default for NetworkConfig {
             max_inventory_per_second: 100,
             max_transaction_per_second: 100,
             max_requests_per_second: 100,
-            dial_timeout_secs: 30,
+            dial_timeout_secs: 10,
             blocked_ips: vec![],
             external_address: None,
             dns_seed: true,

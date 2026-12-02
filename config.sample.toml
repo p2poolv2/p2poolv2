@@ -24,7 +24,7 @@ max_miningshare_per_second = 100
 max_inventory_per_second = 100
 max_transaction_per_second = 100
 max_requests_per_second = 100
-dial_timeout_secs = 30
+dial_timeout_secs = 10
 # Optional external address for nodes behind NAT. If set, this address
 # is advertised to peers instead of auto-detecting from identify observations.
 # external_address = "/ip4/203.0.113.1/tcp/6884"
