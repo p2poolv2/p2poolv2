@@ -14,9 +14,11 @@
 
 use super::{SwarmSend, address_filter};
 use crate::config::Chain;
+use futures::stream::{FuturesUnordered, StreamExt};
 use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
 use std::collections::HashSet;
+use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::lookup_host;
@@ -90,50 +92,73 @@ pub(crate) fn dns_seed_delay(dial_peers_configured: bool) -> Duration {
     }
 }
 
-/// Spawns a short-lived task that resolves the seeds and asks the node actor
-/// to dial each returned address once. DNS lookups never run on the actor
-/// loop; if the actor has stopped, the remaining sends fail and are dropped.
+/// Spawns a short-lived task that resolves every seed in parallel and asks
+/// the node actor to dial each unique address as soon as its seed finishes.
+/// DNS lookups never run on the actor loop; if the actor has stopped, the
+/// task exits early and cancels remaining lookups.
 pub(crate) fn spawn_dns_seed_dials<C: Send + 'static>(
     seeds: DnsSeeds,
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
 ) {
     tokio::spawn(async move {
-        let dial_addresses = resolve_dns_seeds(seeds).await;
-        info!("Dialing {} addresses from DNS seeds", dial_addresses.len());
-        for address in dial_addresses {
-            if let Err(error) = swarm_tx.send(SwarmSend::Dial(address)).await {
-                debug!("Node actor stopped before DNS seed dial: {error}");
-            }
-        }
+        dial_dns_seeds_with(seeds, swarm_tx, |hostname, port| {
+            lookup_host((hostname, port))
+        })
+        .await;
     });
 }
 
-/// Resolves every seed hostname and returns the deduplicated, routable
-/// addresses to dial. A failed or timed out lookup is logged and skipped so
-/// one bad seed does not stop the others.
-pub(crate) async fn resolve_dns_seeds(seeds: DnsSeeds) -> HashSet<Multiaddr> {
-    let mut dial_addresses = HashSet::with_capacity(seeds.hostnames.len() * MAX_ADDRESSES_PER_SEED);
-    for hostname in seeds.hostnames {
-        dial_addresses.extend(resolve_dns_seed(hostname, seeds.port).await);
+/// Resolves every seed hostname in parallel using `lookup` and sends each
+/// unique routable address to `swarm_tx` as its seed resolves, so a slow or
+/// unresponsive seed does not delay dialing peers from faster seeds.
+///
+/// Seeds are resolved with getaddrinfo (via `lookup_host` in production), not
+/// dialed as `/dns` addresses through the libp2p DNS transport (hickory) that
+/// dial_peers use: a `/dns` dial stops at the first IP that connects, while a
+/// seed must yield every A record so the node can connect to many peers. The
+/// two resolvers can disagree on names that only nsswitch knows (mDNS, NSS
+/// plugins).
+async fn dial_dns_seeds_with<C, Lookup, LookupFuture, Resolved>(
+    seeds: DnsSeeds,
+    swarm_tx: mpsc::Sender<SwarmSend<C>>,
+    lookup: Lookup,
+) where
+    Lookup: Fn(&'static str, u16) -> LookupFuture,
+    LookupFuture: Future<Output = io::Result<Resolved>>,
+    Resolved: Iterator<Item = SocketAddr>,
+{
+    let mut pending_lookups: FuturesUnordered<_> = seeds
+        .hostnames
+        .iter()
+        .copied()
+        .map(|hostname| resolve_dns_seed(hostname, lookup(hostname, seeds.port)))
+        .collect();
+
+    let mut queued_addresses =
+        HashSet::with_capacity(seeds.hostnames.len() * MAX_ADDRESSES_PER_SEED);
+    while let Some(addresses) = pending_lookups.next().await {
+        for address in addresses {
+            if queued_addresses.insert(address.clone())
+                && let Err(error) = swarm_tx.send(SwarmSend::Dial(address)).await
+            {
+                debug!("Node actor stopped before DNS seed dial: {error}");
+                return;
+            }
+        }
     }
-    dial_addresses
+    info!("Queued {} DNS seed dial requests", queued_addresses.len());
 }
 
-/// Resolves one seed hostname through the system resolver and returns at
-/// most MAX_ADDRESSES_PER_SEED routable addresses on `port`. Duplicates are
-/// left to the caller, which merges every seed's addresses into one set.
-///
-/// Seeds are resolved here with getaddrinfo, not dialed as `/dns` addresses
-/// through the libp2p DNS transport (hickory) that dial_peers use: a `/dns`
-/// dial stops at the first IP that connects, while a seed must yield every
-/// A record so the node can connect to many peers. The two resolvers can
-/// disagree on names that only nsswitch knows (mDNS, NSS plugins).
-async fn resolve_dns_seed(hostname: &str, port: u16) -> Vec<Multiaddr> {
-    let lookup = timeout(
-        Duration::from_secs(DNS_SEED_LOOKUP_TIMEOUT_SECS),
-        lookup_host((hostname, port)),
-    );
-    match lookup.await {
+/// Awaits the `lookup` for one seed hostname, giving up after
+/// DNS_SEED_LOOKUP_TIMEOUT_SECS, and returns at most MAX_ADDRESSES_PER_SEED
+/// routable addresses. Duplicates are left to the caller, which
+/// deduplicates addresses across seeds.
+async fn resolve_dns_seed(
+    hostname: &str,
+    lookup: impl Future<Output = io::Result<impl Iterator<Item = SocketAddr>>>,
+) -> Vec<Multiaddr> {
+    let timed_lookup = timeout(Duration::from_secs(DNS_SEED_LOOKUP_TIMEOUT_SECS), lookup);
+    match timed_lookup.await {
         Ok(Ok(resolved)) => {
             let dial_addresses = seed_dial_addresses(resolved, MAX_ADDRESSES_PER_SEED);
             info!(
@@ -171,6 +196,8 @@ fn socket_addr_to_multiaddr(address: SocketAddr) -> Multiaddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
+    use tokio::time::{Instant, sleep};
 
     #[test]
     fn socket_addr_to_multiaddr_ipv4() {
@@ -256,5 +283,176 @@ mod tests {
         );
         assert_eq!(seeds.port, TESTNET5_P2P_PORT);
         assert_ne!(seeds, dns_seeds_for_network(Chain::Testnet4).unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_dns_seeds_dials_fast_seed_before_stalled_seed_times_out() {
+        let seeds = DnsSeeds {
+            hostnames: &["stalled.seed", "healthy.seed"],
+            port: TESTNET5_P2P_PORT,
+        };
+        let (sender, mut receiver) = mpsc::channel::<SwarmSend<()>>(16);
+        let started = Instant::now();
+
+        let dial_task = tokio::spawn(dial_dns_seeds_with(
+            seeds,
+            sender,
+            |hostname, port| async move {
+                match hostname {
+                    "stalled.seed" => {
+                        pending::<()>().await;
+                        Ok(Vec::new().into_iter())
+                    }
+                    "healthy.seed" => {
+                        sleep(Duration::from_millis(50)).await;
+                        Ok(vec![SocketAddr::from(([23, 227, 187, 89], port))].into_iter())
+                    }
+                    other => panic!("unexpected seed hostname: {other}"),
+                }
+            },
+        ));
+
+        let expected: Multiaddr = "/ip4/23.227.187.89/tcp/56886".parse().unwrap();
+        match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => assert_eq!(address, expected),
+            other => panic!("expected dial message, got {other:?}"),
+        }
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+
+        dial_task.await.unwrap();
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(DNS_SEED_LOOKUP_TIMEOUT_SECS)
+        );
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_dns_seeds_runs_lookups_in_parallel() {
+        let seeds = DnsSeeds {
+            hostnames: &["first.seed", "second.seed"],
+            port: TESTNET5_P2P_PORT,
+        };
+        let (sender, mut receiver) = mpsc::channel::<SwarmSend<()>>(16);
+        let lookup_delay = Duration::from_secs(DNS_SEED_LOOKUP_TIMEOUT_SECS - 1);
+        let started = Instant::now();
+
+        dial_dns_seeds_with(seeds, sender, move |hostname, port| async move {
+            sleep(lookup_delay).await;
+            match hostname {
+                "first.seed" => Ok(vec![SocketAddr::from(([23, 227, 187, 89], port))].into_iter()),
+                "second.seed" => Ok(vec![SocketAddr::from(([23, 227, 187, 90], port))].into_iter()),
+                other => panic!("unexpected seed hostname: {other}"),
+            }
+        })
+        .await;
+
+        assert_eq!(started.elapsed(), lookup_delay);
+        let first_address = match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => address,
+            other => panic!("expected first dial message, got {other:?}"),
+        };
+        let second_address = match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => address,
+            other => panic!("expected second dial message, got {other:?}"),
+        };
+        assert!(receiver.recv().await.is_none());
+
+        let first_expected: Multiaddr = "/ip4/23.227.187.89/tcp/56886".parse().unwrap();
+        let second_expected: Multiaddr = "/ip4/23.227.187.90/tcp/56886".parse().unwrap();
+        assert_eq!(
+            HashSet::from([first_address, second_address]),
+            HashSet::from([first_expected, second_expected])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_dns_seeds_skips_failed_seed_and_deduplicates() {
+        let seeds = DnsSeeds {
+            hostnames: &["failing.seed", "first.seed", "second.seed"],
+            port: TESTNET5_P2P_PORT,
+        };
+        let (sender, mut receiver) = mpsc::channel::<SwarmSend<()>>(16);
+
+        dial_dns_seeds_with(seeds, sender, |hostname, port| async move {
+            match hostname {
+                "failing.seed" => Err(io::Error::other("lookup failed")),
+                "first.seed" => Ok(vec![
+                    SocketAddr::from(([23, 227, 187, 89], port)),
+                    SocketAddr::from(([23, 227, 187, 90], port)),
+                ]
+                .into_iter()),
+                "second.seed" => Ok(vec![
+                    SocketAddr::from(([23, 227, 187, 90], port)),
+                    SocketAddr::from(([23, 227, 187, 91], port)),
+                ]
+                .into_iter()),
+                other => panic!("unexpected seed hostname: {other}"),
+            }
+        })
+        .await;
+
+        let first_address = match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => address,
+            other => panic!("expected first dial message, got {other:?}"),
+        };
+        let second_address = match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => address,
+            other => panic!("expected second dial message, got {other:?}"),
+        };
+        let third_address = match receiver.recv().await {
+            Some(SwarmSend::Dial(address)) => address,
+            other => panic!("expected third dial message, got {other:?}"),
+        };
+        assert!(receiver.recv().await.is_none());
+
+        let first_expected: Multiaddr = "/ip4/23.227.187.89/tcp/56886".parse().unwrap();
+        let second_expected: Multiaddr = "/ip4/23.227.187.90/tcp/56886".parse().unwrap();
+        let third_expected: Multiaddr = "/ip4/23.227.187.91/tcp/56886".parse().unwrap();
+        assert_eq!(
+            HashSet::from([first_address, second_address, third_address]),
+            HashSet::from([first_expected, second_expected, third_expected])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_dns_seed_dials_empty_hostnames_dials_nothing() {
+        let seeds = DnsSeeds {
+            hostnames: &[],
+            port: TESTNET5_P2P_PORT,
+        };
+        let (sender, mut receiver) = mpsc::channel::<SwarmSend<()>>(16);
+
+        spawn_dns_seed_dials(seeds, sender);
+
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_dns_seeds_stops_early_when_swarm_channel_closed() {
+        let seeds = DnsSeeds {
+            hostnames: &["stalled.seed", "healthy.seed"],
+            port: TESTNET5_P2P_PORT,
+        };
+        let (sender, receiver) = mpsc::channel::<SwarmSend<()>>(1);
+        drop(receiver);
+        let started = Instant::now();
+
+        dial_dns_seeds_with(seeds, sender, |hostname, port| async move {
+            match hostname {
+                "stalled.seed" => {
+                    pending::<()>().await;
+                    Ok(Vec::new().into_iter())
+                }
+                "healthy.seed" => {
+                    sleep(Duration::from_millis(50)).await;
+                    Ok(vec![SocketAddr::from(([23, 227, 187, 89], port))].into_iter())
+                }
+                other => panic!("unexpected seed hostname: {other}"),
+            }
+        })
+        .await;
+
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
     }
 }

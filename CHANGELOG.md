@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- DNS seeds are looked up in parallel, and addresses from each seed are
+  dialed as soon as that seed answers, so a slow or unreachable seed no
+  longer delays finding peers.
 - The minimum supported Rust version is now 1.89, required by `aes`
   0.9.4, which the `snow` update pulls in.
 
