@@ -209,8 +209,8 @@ mod tests {
     use crate::test_utils::{build_current_test_chain, electrum_scripthash};
     use crate::tip::read_tip;
     use bitcoin::ScriptBuf;
+    use bitcoin::block::Header;
     use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
-    use p2poolv2_lib::shares::share_block::ShareHeader;
     use p2poolv2_lib::store::script_history::script_hash;
     use p2poolv2_lib::test_utils::{
         PUBKEY_2G, TestShareBlockBuilder, build_confirmed_test_chain, confirm_test_block,
@@ -235,8 +235,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(result["height"], json!(3));
-        let decoded: ShareHeader = deserialize_hex(result["hex"].as_str().unwrap()).unwrap();
-        assert_eq!(decoded, blocks[3].header);
+        let decoded: Header = deserialize_hex(result["hex"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded.prev_blockhash, blocks[2].block_hash());
+        assert_eq!(decoded.merkle_root, blocks[3].merkle_root().unwrap());
         assert!(session.has_subscriptions());
     }
 

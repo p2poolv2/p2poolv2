@@ -17,6 +17,7 @@
 //! the next notification would then go back to an older tip.
 
 use crate::error::ElectrumServerError;
+use crate::header::share_header_for_electrum;
 use bitcoin::consensus::encode::serialize_hex;
 use p2poolv2_lib::monitoring_events::MonitoringEventReceiver;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
@@ -38,7 +39,7 @@ pub(crate) type TipReceiver = watch::Receiver<Option<Arc<Tip>>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tip {
     pub(crate) height: u32,
-    /// Hex of the consensus-encoded `ShareHeader`, as
+    /// Hex of the share's 80-byte served header (see `header`), as
     /// `blockchain.block.header` returns it.
     pub(crate) header_hex: String,
 }
@@ -50,14 +51,17 @@ impl Tip {
     }
 }
 
-/// Read the confirmed tip height and the header at that height.
+/// Read the confirmed tip height and the served header at that height.
+///
+/// The tip share's body is always stored, so a missing body is `NotFound`.
 pub(crate) fn read_tip(chain_store_handle: &ChainStoreHandle) -> Result<Tip, StoreError> {
     let height = chain_store_handle
         .get_tip_height()?
         .ok_or_else(|| StoreError::NotFound("no confirmed share chain".into()))?;
-    let header = chain_store_handle
-        .get_confirmed_at_height(height)
-        .and_then(|blockhash| chain_store_handle.get_share_header(&blockhash))?;
+    let share_hash = chain_store_handle.get_confirmed_at_height(height)?;
+    let share_header = chain_store_handle.get_share_header(&share_hash)?;
+    let header = share_header_for_electrum(chain_store_handle, &share_hash, &share_header)?
+        .ok_or_else(|| StoreError::NotFound(format!("tip share {share_hash} has no body")))?;
     Ok(Tip {
         height,
         header_hex: serialize_hex(&header),
@@ -146,9 +150,9 @@ pub(crate) async fn publish_tip(
 mod tests {
     use super::*;
     use crate::test_utils::{build_current_test_chain, wake_event};
+    use bitcoin::block::Header;
     use bitcoin::consensus::encode::deserialize_hex;
     use p2poolv2_lib::monitoring_events::{MonitoringEvent, create_monitoring_event_channel};
-    use p2poolv2_lib::shares::share_block::ShareHeader;
     use p2poolv2_lib::test_utils::{
         TestShareBlockBuilder, build_confirmed_test_chain, confirm_test_block, funding_outpoint,
         setup_test_chain_store_handle, test_funding_transaction,
@@ -167,8 +171,9 @@ mod tests {
         let tip = read_tip(&chain_store_handle).unwrap();
 
         assert_eq!(tip.height, 3);
-        let decoded: ShareHeader = deserialize_hex(&tip.header_hex).unwrap();
-        assert_eq!(decoded, blocks[3].header);
+        let decoded: Header = deserialize_hex(&tip.header_hex).unwrap();
+        assert_eq!(decoded.prev_blockhash, blocks[2].block_hash());
+        assert_eq!(decoded.merkle_root, blocks[3].merkle_root().unwrap());
         assert_eq!(tip.to_json(), json!({ "height": 3, "hex": tip.header_hex }));
     }
 
@@ -245,8 +250,9 @@ mod tests {
 
         let published = tip_receiver.borrow_and_update().clone().unwrap();
         assert_eq!(published.height, 3);
-        let decoded: ShareHeader = deserialize_hex(&published.header_hex).unwrap();
-        assert_eq!(decoded, next_block.header);
+        let decoded: Header = deserialize_hex(&published.header_hex).unwrap();
+        assert_eq!(decoded.prev_blockhash, blocks[2].block_hash());
+        assert_eq!(decoded.merkle_root, next_block.merkle_root().unwrap());
         shutdown.cancel();
     }
 
