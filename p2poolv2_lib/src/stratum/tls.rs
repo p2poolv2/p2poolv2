@@ -12,6 +12,8 @@
 
 use bitcoin::hashes::Hash;
 use bitcoin::hashes::sha256;
+use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,6 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
+use tokio::time::interval;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -48,10 +53,10 @@ pub struct TlsError {
     pub message: String,
 }
 
-impl std::error::Error for TlsError {}
+impl Error for TlsError {}
 
-impl std::fmt::Display for TlsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TlsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.message)
     }
 }
@@ -164,8 +169,8 @@ impl ReloadingCertificateResolver {
     }
 }
 
-impl std::fmt::Debug for ReloadingCertificateResolver {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ReloadingCertificateResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ReloadingCertificateResolver")
             .finish_non_exhaustive()
@@ -222,14 +227,14 @@ pub fn spawn_certificate_reloader(
     key_path: PathBuf,
     initial_digests: CertificateFileDigests,
     initial_key: Arc<CertifiedKey>,
-    interval: Duration,
+    reload_interval: Duration,
 ) -> watch::Receiver<Arc<CertifiedKey>> {
     let (sender, receiver) = watch::channel(initial_key);
     tokio::spawn(run_certificate_reloader(
         cert_path,
         key_path,
         sender,
-        interval,
+        reload_interval,
         initial_digests,
     ));
     receiver
@@ -244,12 +249,12 @@ async fn run_certificate_reloader(
     cert_path: PathBuf,
     key_path: PathBuf,
     sender: watch::Sender<Arc<CertifiedKey>>,
-    interval: Duration,
+    reload_interval: Duration,
     initial_digests: CertificateFileDigests,
 ) {
     let mut last_digests = initial_digests;
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticker = interval(reload_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     ticker.tick().await;
     loop {
         tokio::select! {
@@ -306,16 +311,16 @@ pub async fn complete_handshake(
     tls_acceptor: TlsAcceptor,
     stream: TcpStream,
     handshake_timeout: Duration,
-    addr: SocketAddr,
+    client_address: SocketAddr,
 ) -> Option<TlsStream<TcpStream>> {
-    match tokio::time::timeout(handshake_timeout, tls_acceptor.accept(stream)).await {
+    match timeout(handshake_timeout, tls_acceptor.accept(stream)).await {
         Ok(Ok(tls_stream)) => Some(tls_stream),
         Ok(Err(error)) => {
-            debug!("TLS handshake with {} failed: {}", addr, error);
+            debug!("TLS handshake with {} failed: {}", client_address, error);
             None
         }
         Err(_) => {
-            debug!("TLS handshake with {} timed out", addr);
+            debug!("TLS handshake with {} timed out", client_address);
             None
         }
     }
@@ -325,6 +330,8 @@ pub async fn complete_handshake(
 mod test_utils {
     use super::*;
     use rcgen::generate_simple_self_signed;
+    use tokio::time::Instant;
+    use tokio::time::sleep;
 
     /// Write a freshly generated self-signed certificate and key to `directory`.
     ///
@@ -348,15 +355,15 @@ mod test_utils {
         resolver: &ReloadingCertificateResolver,
         expected_der: &[u8],
     ) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if resolver.current_certificate_der().as_deref() == Some(expected_der) {
                 return true;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -369,6 +376,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
+    use tokio::time::sleep;
     use tokio_rustls::TlsConnector;
     use tokio_rustls::rustls::ClientConfig;
     use tokio_rustls::rustls::RootCertStore;
@@ -527,7 +535,7 @@ mod tests {
         let resolver = ReloadingCertificateResolver::new(current_key);
 
         fs::write(&cert_path, b"not a certificate").unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(200)).await;
 
         assert_eq!(resolver.current_certificate_der(), Some(first_der));
 
@@ -602,14 +610,19 @@ mod tests {
             let stream = TcpStream::connect(address).await.unwrap();
             // Hold the connection open far longer than the handshake timeout,
             // so the handshake can only end through the timeout, never EOF.
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            sleep(Duration::from_secs(30)).await;
             drop(stream);
         });
-        let (stream, addr) = listener.accept().await.unwrap();
+        let (stream, client_address) = listener.accept().await.unwrap();
 
-        let handshake = tokio::time::timeout(
+        let handshake = timeout(
             Duration::from_secs(2),
-            complete_handshake(tls_acceptor, stream, Duration::from_millis(50), addr),
+            complete_handshake(
+                tls_acceptor,
+                stream,
+                Duration::from_millis(50),
+                client_address,
+            ),
         )
         .await
         .expect("the handshake must time out well before the client closes");
