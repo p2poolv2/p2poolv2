@@ -466,7 +466,7 @@ async fn start_tls_listener(
     let current_key = spawn_certificate_reloader(
         tls_settings.cert_path.clone(),
         tls_settings.key_path.clone(),
-        tls_settings.initial_timestamps.clone(),
+        tls_settings.initial_digests.clone(),
         tls_settings.initial_key.clone(),
         CERTIFICATE_RELOAD_INTERVAL,
     );

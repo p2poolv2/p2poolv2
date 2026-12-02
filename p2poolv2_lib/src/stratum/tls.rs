@@ -10,13 +10,14 @@
 //! through a `tokio::sync::watch` channel: the resolver clones the current
 //! `Arc` on every handshake, so no lock is taken on the accept path.
 
+use bitcoin::hashes::Hash;
+use bitcoin::hashes::sha256;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::SystemTime;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -69,26 +70,26 @@ pub struct StratumTlsConfig {
     pub key_path: PathBuf,
     /// The certificate and key read at startup, served until the first reload.
     pub(crate) initial_key: Arc<CertifiedKey>,
-    /// File stamps recorded before `initial_key` was read, handed to the
+    /// File digests recorded before `initial_key` was read, handed to the
     /// reloader so a renewal that lands after startup is still loaded.
-    pub(crate) initial_timestamps: CertificateFileStamps,
+    pub(crate) initial_digests: CertificateFileDigests,
 }
 
 impl StratumTlsConfig {
     /// Read and check the certificate pair for the TLS listener.
     ///
-    /// The stamps are recorded before the key is read, so a renewal that lands
+    /// The digests are recorded before the key is read, so a renewal that lands
     /// in between differs from them and is picked up by the reloader. The
     /// error names the file and the reason.
     pub fn load(port: u16, cert_path: PathBuf, key_path: PathBuf) -> Result<Self, TlsError> {
-        let initial_stamps = certificate_file_stamps(&cert_path, &key_path);
+        let initial_digests = certificate_file_digests(&cert_path, &key_path);
         let initial_key = load_certified_key(&cert_path, &key_path)?;
         Ok(Self {
             port,
             cert_path,
             key_path,
             initial_key,
-            initial_timestamps: initial_stamps,
+            initial_digests,
         })
     }
 }
@@ -177,57 +178,49 @@ impl ResolvesServerCert for ReloadingCertificateResolver {
     }
 }
 
-/// Modification time and length of one watched file.
+/// SHA-256 of the contents of `path`, or `None` when it cannot be read.
 ///
-/// Comparing both catches a renewal that keeps the same length, and a rewrite
-/// that lands within the filesystem's timestamp granularity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    length: u64,
+/// Comparing contents catches every rewrite, however soon it follows the last
+/// one. A modification time can miss a rewrite that lands in the same
+/// filesystem timestamp tick with the same length. A digest also keeps no
+/// second copy of the private key in memory.
+fn digest_of(path: &Path) -> Option<sha256::Hash> {
+    let contents = fs::read(path).ok()?;
+    Some(sha256::Hash::hash(&contents))
 }
 
-/// The modification time and length of `path`, or `None` when it cannot be read.
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(FileStamp {
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-    })
-}
-
-/// The stamps of the certificate and key files, recorded before the initial load.
+/// The digests of the certificate and key files, recorded before the initial load.
 ///
 /// Hand this to `spawn_certificate_reloader` so a renewal that lands between
 /// the load and the start of the reload task is still seen as a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateFileStamps {
-    certificate: Option<FileStamp>,
-    key: Option<FileStamp>,
+pub struct CertificateFileDigests {
+    certificate: Option<sha256::Hash>,
+    key: Option<sha256::Hash>,
 }
 
-/// Record the current stamps of the certificate and key files.
+/// Record the current digests of the certificate and key files.
 ///
 /// Call this before `load_certified_key` and pass the result to
-/// `spawn_certificate_reloader`: a renewal that lands after the stamps were
-/// taken then differs from the recorded stamps and is loaded on the next tick.
-pub fn certificate_file_stamps(cert_path: &Path, key_path: &Path) -> CertificateFileStamps {
-    CertificateFileStamps {
-        certificate: stamp_of(cert_path),
-        key: stamp_of(key_path),
+/// `spawn_certificate_reloader`: a renewal that lands after the digests were
+/// taken then differs from the recorded digests and is loaded on the next tick.
+pub fn certificate_file_digests(cert_path: &Path, key_path: &Path) -> CertificateFileDigests {
+    CertificateFileDigests {
+        certificate: digest_of(cert_path),
+        key: digest_of(key_path),
     }
 }
 
 /// Start the task that reloads the certificate and key when the files change.
 ///
 /// Returns the receiver the resolver reads. The task stops once every receiver
-/// is dropped, so it ends with the server. `initial_stamps` must be recorded
-/// with `certificate_file_stamps` before the initial load, so a renewal that
+/// is dropped, so it ends with the server. `initial_digests` must be recorded
+/// with `certificate_file_digests` before the initial load, so a renewal that
 /// lands during startup is still seen as a change.
 pub fn spawn_certificate_reloader(
     cert_path: PathBuf,
     key_path: PathBuf,
-    initial_stamps: CertificateFileStamps,
+    initial_digests: CertificateFileDigests,
     initial_key: Arc<CertifiedKey>,
     interval: Duration,
 ) -> watch::Receiver<Arc<CertifiedKey>> {
@@ -237,27 +230,24 @@ pub fn spawn_certificate_reloader(
         key_path,
         sender,
         interval,
-        initial_stamps.certificate,
-        initial_stamps.key,
+        initial_digests,
     ));
     receiver
 }
 
-/// Re-read the certificate and key whenever their stamps change.
+/// Re-read the certificate and key whenever their contents change.
 ///
 /// A failed reload logs a warning and keeps the previous key, so a half
-/// written renewal never takes the listener down. The stamps are only
+/// written renewal never takes the listener down. The digests are only
 /// advanced on success, so a partially written pair is retried next tick.
 async fn run_certificate_reloader(
     cert_path: PathBuf,
     key_path: PathBuf,
     sender: watch::Sender<Arc<CertifiedKey>>,
     interval: Duration,
-    initial_certificate_stamp: Option<FileStamp>,
-    initial_key_stamp: Option<FileStamp>,
+    initial_digests: CertificateFileDigests,
 ) {
-    let mut last_certificate_stamp = initial_certificate_stamp;
-    let mut last_key_stamp = initial_key_stamp;
+    let mut last_digests = initial_digests;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;
@@ -268,15 +258,11 @@ async fn run_certificate_reloader(
                 return;
             }
             _ = ticker.tick() => {
-                let certificate_stamp = stamp_of(&cert_path);
-                let key_stamp = stamp_of(&key_path);
-                let files_changed = certificate_stamp != last_certificate_stamp
-                    || key_stamp != last_key_stamp;
-                if files_changed {
+                let digests = certificate_file_digests(&cert_path, &key_path);
+                if digests != last_digests {
                     match load_certified_key(&cert_path, &key_path) {
                         Ok(certified_key) => {
-                            last_certificate_stamp = certificate_stamp;
-                            last_key_stamp = key_stamp;
+                            last_digests = digests;
                             info!("Reloaded TLS certificate from {}", cert_path.display());
                             if sender.send(certified_key).is_err() {
                                 return;
@@ -469,12 +455,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (cert_path, key_path, first_der) =
             write_certificate_pair(directory.path(), vec!["localhost".to_string()], "a");
-        let initial_stamps = certificate_file_stamps(&cert_path, &key_path);
+        let initial_digests = certificate_file_digests(&cert_path, &key_path);
         let initial_key = load_certified_key(&cert_path, &key_path).unwrap();
         let current_key = spawn_certificate_reloader(
             cert_path.clone(),
             key_path.clone(),
-            initial_stamps,
+            initial_digests,
             initial_key,
             Duration::from_millis(10),
         );
@@ -497,7 +483,7 @@ mod tests {
         let (cert_path, key_path, first_der) =
             write_certificate_pair(directory.path(), vec!["localhost".to_string()], "a");
         // start_tls_listener records the stamps before it loads the key.
-        let initial_stamps = certificate_file_stamps(&cert_path, &key_path);
+        let initial_digests = certificate_file_digests(&cert_path, &key_path);
         let initial_key = load_certified_key(&cert_path, &key_path).unwrap();
         assert_eq!(initial_key.cert[0].as_ref(), first_der.as_slice());
 
@@ -510,7 +496,7 @@ mod tests {
         let current_key = spawn_certificate_reloader(
             cert_path.clone(),
             key_path.clone(),
-            initial_stamps,
+            initial_digests,
             initial_key,
             Duration::from_millis(10),
         );
@@ -529,12 +515,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (cert_path, key_path, first_der) =
             write_certificate_pair(directory.path(), vec!["localhost".to_string()], "a");
-        let initial_stamps = certificate_file_stamps(&cert_path, &key_path);
+        let initial_digests = certificate_file_digests(&cert_path, &key_path);
         let initial_key = load_certified_key(&cert_path, &key_path).unwrap();
         let current_key = spawn_certificate_reloader(
             cert_path.clone(),
             key_path.clone(),
-            initial_stamps,
+            initial_digests,
             initial_key,
             Duration::from_millis(10),
         );
