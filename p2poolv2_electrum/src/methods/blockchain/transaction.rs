@@ -5,6 +5,7 @@
 //! `blockchain.transaction.get`: confirmed share chain transactions, raw or
 //! decoded in the bitcoind `getrawtransaction` shape plus p2pool extras.
 
+use crate::header::share_header_for_electrum;
 use crate::methods::blockchain::script::script_pubkey_json;
 use crate::methods::{param, store_read_error};
 use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
@@ -28,6 +29,10 @@ use std::str::FromStr;
 struct ConfirmedTxLocation {
     /// The blockhash containing a tx
     blockhash: BlockHash,
+    /// Hash of the served header (see `header`) of the share containing the
+    /// tx: the hash a client computes from `blockchain.block.header` at
+    /// `height`.
+    served_blockhash: BlockHash,
     /// The height of the blockhash
     height: u32,
     /// Timestamp in the block header of the block containing the confirmed tx
@@ -94,8 +99,11 @@ fn parse_verbose(verbose: Option<&Value>) -> Result<bool, RpcError> {
 }
 
 /// The confirmed block containing `txid` (from
-/// `ChainStoreHandle::get_confirmed_block_for_txid`), its header time, and
-/// the confirmed tip. No confirmed block is "transaction not found".
+/// `ChainStoreHandle::get_confirmed_block_for_txid`), the hash of its served
+/// header, its header time, and the confirmed tip. No confirmed block is
+/// "transaction not found". Pruning removes a block from its transactions'
+/// block lists, so a block found here had its body stored, and missing
+/// transaction ids for it are `INTERNAL_ERROR`.
 fn confirmed_location(
     chain_store_handle: &ChainStoreHandle,
     txid: &Txid,
@@ -104,18 +112,26 @@ fn confirmed_location(
         .get_confirmed_block_for_txid(txid)
         .map_err(store_read_error)?
         .ok_or_else(|| transaction_not_found(txid))?;
-    let time = chain_store_handle
+    let share_header = chain_store_handle
         .get_share_header(&blockhash)
+        .map_err(store_read_error)?;
+    let served_header = share_header_for_electrum(chain_store_handle, &blockhash, &share_header)
         .map_err(store_read_error)?
-        .time;
+        .ok_or_else(|| {
+            RpcError::new(
+                INTERNAL_ERROR,
+                format!("confirmed share {blockhash} holding {txid} has no stored transaction ids"),
+            )
+        })?;
     let tip_height = chain_store_handle
         .get_tip_height()
         .map_err(store_read_error)?
         .ok_or_else(|| RpcError::new(INTERNAL_ERROR, "no confirmed share chain"))?;
     Ok(ConfirmedTxLocation {
         blockhash,
+        served_blockhash: served_header.block_hash(),
         height,
-        header_time: time,
+        header_time: share_header.time,
         tip_height,
     })
 }
@@ -128,7 +144,8 @@ fn transaction_not_found(txid: &Txid) -> RpcError {
 /// transaction, with `value` in BTC, plus the p2pool extras: a `p2pool`
 /// object per output (see `output_json`) and `p2pool_tip_height`, the
 /// confirmed tip those heights are to be compared against (as tip + 1, the
-/// next block).
+/// next block). `blockhash` is the hash of the share's served header, the
+/// same hash a client computes from `blockchain.block.header`.
 fn verbose_transaction(
     transaction: &Transaction,
     output_origins: &[OutputOrigin],
@@ -159,7 +176,7 @@ fn verbose_transaction(
         "vin": inputs,
         "vout": outputs,
         "hex": serialize_hex(transaction),
-        "blockhash": location.blockhash.to_string(),
+        "blockhash": location.served_blockhash.to_string(),
         "confirmations": location.tip_height.saturating_sub(location.height) + 1,
         "time": location.header_time,
         "blocktime": location.header_time,
@@ -228,6 +245,8 @@ mod tests {
     use crate::methods::dispatch;
     use crate::protocol::NOT_SYNCED;
     use crate::test_utils::build_current_test_chain;
+    use bitcoin::block::Header;
+    use bitcoin::consensus::encode::deserialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Witness};
     use p2poolv2_lib::address::Address;
@@ -284,12 +303,15 @@ mod tests {
             &json!([coinbase.compute_txid().to_string(), true]),
         )
         .unwrap();
+        let header_hex =
+            dispatch(&chain_store_handle, "blockchain.block.header", &json!([1])).unwrap();
+        let served_header: Header = deserialize_hex(header_hex.as_str().unwrap()).unwrap();
 
         assert_eq!(verbose["txid"], json!(coinbase.compute_txid().to_string()));
         assert_eq!(verbose["hex"], json!(serialize_hex(coinbase)));
         assert_eq!(
             verbose["blockhash"],
-            json!(blocks[1].block_hash().to_string())
+            json!(served_header.block_hash().to_string())
         );
         assert_eq!(verbose["confirmations"], json!(2));
         assert_eq!(verbose["time"], json!(blocks[1].header.time));
