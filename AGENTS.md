@@ -8,7 +8,7 @@ Stratum, which form a DAG-based share chain with uncle support. Payouts
 are calculated via PPLNS and paid directly from coinbase transactions.
 
 Project name is P2Poolv2 (no whitespace). Rust edition 2024, minimum
-rust-version 1.88.
+rust-version 1.89.
 
 ## Build and test commands
 

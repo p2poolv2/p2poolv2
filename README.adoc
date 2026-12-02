@@ -245,7 +245,7 @@ sudo systemctl enable --now p2poolv2@mainnet
 
 ==== MSRV and Edition
 
-MSRV 1.88 with 2024 edition is required to build p2poolv2.
+MSRV 1.89 with 2024 edition is required to build p2poolv2.
 
 ==== Build
 
