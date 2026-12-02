@@ -5,9 +5,11 @@
 //! `server.*` methods: protocol version negotiation, banner and features.
 //! They answer whether or not the node is synced.
 
+use crate::header::share_header_for_electrum;
 use crate::methods::blockchain::scripthash::HISTORY_PAGE_SIZE;
-use crate::methods::param;
+use crate::methods::{param, store_read_error};
 use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
+use bitcoin::BlockHash;
 use p2poolv2_lib::accounting::payout::sharechain_pplns::pplns_window::{
     COINBASE_MATURITY, PAYOUT_DEPTH, PRUNE_DEPTH,
 };
@@ -102,10 +104,11 @@ fn parse_protocol_version(version: &str) -> Option<Vec<u32>> {
 /// with the network, the depths a wallet needs to judge output maturity
 /// and expiry without hardcoding consensus constants, and the
 /// `blockchain.scripthash.get_history` page size.
+///
+/// `genesis_hash` is the hash of the genesis share's served header, the
+/// hash a client computes for height 0.
 pub(crate) fn server_features(chain_store_handle: &ChainStoreHandle) -> Result<Value, RpcError> {
-    let genesis_hash = chain_store_handle
-        .get_genesis_blockhash()
-        .ok_or_else(|| RpcError::new(INTERNAL_ERROR, "share chain genesis is not stored"))?;
+    let genesis_hash = served_genesis_hash(chain_store_handle)?;
     Ok(json!({
         "genesis_hash": genesis_hash.to_string(),
         "hosts": {},
@@ -124,6 +127,16 @@ pub(crate) fn server_features(chain_store_handle: &ChainStoreHandle) -> Result<V
     }))
 }
 
+/// The hash of the genesis share's served header.
+fn served_genesis_hash(chain_store_handle: &ChainStoreHandle) -> Result<BlockHash, RpcError> {
+    let genesis_blockhash = chain_store_handle
+        .get_genesis_blockhash()
+        .ok_or_else(|| RpcError::new(INTERNAL_ERROR, "share chain genesis is not stored"))?;
+    let header = share_header_for_electrum(chain_store_handle, &genesis_blockhash)
+        .map_err(store_read_error)?;
+    Ok(header.block_hash())
+}
+
 fn software_version() -> String {
     format!("P2Poolv2 {}", env!("CARGO_PKG_VERSION"))
 }
@@ -132,6 +145,7 @@ fn software_version() -> String {
 mod tests {
     use super::*;
     use crate::methods::dispatch;
+    use bitcoin::block::{Header, Version};
     use p2poolv2_lib::test_utils::{
         build_confirmed_test_chain, genesis_for_tests, setup_test_chain_store_handle,
     };
@@ -270,9 +284,18 @@ mod tests {
 
         let features = dispatch(&chain_store_handle, "server.features", &json!([])).unwrap();
 
+        let genesis = genesis_for_tests();
+        let served_genesis = Header {
+            version: Version::ONE,
+            prev_blockhash: genesis.header.prev_share_blockhash,
+            merkle_root: genesis.merkle_root().unwrap(),
+            time: genesis.header.time,
+            bits: genesis.header.bits,
+            nonce: 0,
+        };
         assert_eq!(
             features["genesis_hash"],
-            json!(genesis_for_tests().block_hash().to_string())
+            json!(served_genesis.block_hash().to_string())
         );
         assert_eq!(features["protocol_min"], json!("1.4"));
         assert_eq!(features["protocol_max"], json!("1.4"));
