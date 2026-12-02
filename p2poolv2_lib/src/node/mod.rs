@@ -268,6 +268,7 @@ impl Node {
             .with_swarm_config(|cfg| {
                 cfg.with_idle_connection_timeout(Duration::from_secs(IDLE_CONNECTION_TIMEOUT_SECS))
             })
+            .with_connection_timeout(Duration::from_secs(dial_timeout_secs))
             .build();
 
         info!("Local peer id: {}", swarm.local_peer_id());
@@ -1106,6 +1107,43 @@ mod tests {
                 .await
                 .is_err(),
             "No TCP connection should reach a blocked IP, dial error: {dial_error}"
+        );
+    }
+
+    /// A peer that accepts TCP but never answers the protocol handshake
+    /// keeps the dial pending for the configured dial_timeout_secs, which
+    /// is longer than the libp2p swarm builder default of 10 seconds.
+    #[tokio::test]
+    async fn test_dial_timeout_secs_above_ten_seconds_is_honored() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent_peer = tokio::spawn(async move {
+            let (_held_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let mut config = build_test_config("", None);
+        config.network.dial_peers = vec![format!("/ip4/127.0.0.1/tcp/{port}")];
+        config.network.dial_timeout_secs = 12;
+        let start = Instant::now();
+        let mut node = build_test_node(config);
+
+        let dial_error = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(SwarmEvent::OutgoingConnectionError { error, .. }) =
+                    node.swarm.next().await
+                {
+                    return error;
+                }
+            }
+        })
+        .await
+        .expect("Dial to a silent peer should time out");
+        let elapsed = start.elapsed();
+        silent_peer.abort();
+
+        assert!(
+            elapsed >= Duration::from_secs(11),
+            "Dial failed after {elapsed:?}, before dial_timeout_secs of 12s: {dial_error}"
         );
     }
 
