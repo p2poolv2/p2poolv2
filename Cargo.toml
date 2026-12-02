@@ -25,7 +25,7 @@ repository = "https://github.com/p2poolv2/p2poolv2"
 keywords = ["bitcoin", "mining", "pool", "p2p"]
 categories = ["cryptography::cryptocurrencies"]
 exclude=["tests"]
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 
 [profile.release]
@@ -63,9 +63,9 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 serde = { version = "1.0", features = ["derive"] }
 clap = { version = "4.0", features = ["derive", "env"] }
 hex = "0.4.3"
-# On the digest 0.11 generation. libp2p-noise still pulls sha2 0.10 through
-# snow, so digest 0.10 remains in the tree until snow moves. The known-answer
-# tests in p2poolv2_lib/src/auth.rs pin the HMAC output across upgrades.
+# On the digest 0.11 generation. digest 0.10 remains in the tree only through
+# sha1, pulled in by axum and tungstenite. The known-answer tests in
+# p2poolv2_lib/src/auth.rs pin the HMAC output across upgrades.
 hmac = "0.13"
 sha2 = "0.11"
 rocksdb = { version = "0.25.0", features = ["multi-threaded-cf"] }

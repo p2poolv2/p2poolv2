@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Updated `snow` to 0.10.3 for a handshake error rollback that did not
+  restore the cipher state (RUSTSEC-2026-0626).
+
+### Changed
+
+- The minimum supported Rust version is now 1.89, required by `aes`
+  0.9.4, which the `snow` update pulls in.
+
 ## [v0.19.1] - 2026-11-30
 
 This is a security release. All P2Poolv2 nodes should upgrade.

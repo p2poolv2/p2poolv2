@@ -51,13 +51,10 @@ For these, the gate above is necessary but not sufficient. Add:
 
 ## Deliberately held back
 
-`sha2` and `hmac` are pinned to the digest 0.10 generation. Upgrading while
-`libp2p-identity` still pins the older stack through `ed25519-dalek`, `hkdf`
-and `curve25519-dalek` compiles both and adds seven duplicate crates for no
-functional gain. The reason and the removal condition are recorded above the
-entries in the root `Cargo.toml`. The known-answer tests in
-`p2poolv2_lib/src/auth.rs` pin the output, so the upgrade is safe whenever
-`libp2p-identity` moves.
+`sha2` and `hmac` are on the digest 0.11 generation. `digest` 0.10
+remains in the tree only through `sha1`, which `axum` and `tungstenite`
+pull in, so it goes away when they move. The known-answer tests in
+`p2poolv2_lib/src/auth.rs` pin the HMAC output across upgrades.
 
 Advisories that cannot be fixed here are listed in `deny.toml`, each with the
 upstream blocker and the condition for removing the entry. An ignore list
