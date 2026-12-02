@@ -258,7 +258,6 @@ impl Node {
             .upgrade(libp2p::core::upgrade::Version::V1)
             .authenticate(noise_config)
             .multiplex(libp2p::yamux::Config::default())
-            .timeout(Duration::from_secs(dial_timeout_secs))
             .boxed();
 
         let mut swarm = SwarmBuilder::with_existing_identity(id_keys)
@@ -268,6 +267,8 @@ impl Node {
             .with_swarm_config(|cfg| {
                 cfg.with_idle_connection_timeout(Duration::from_secs(IDLE_CONNECTION_TIMEOUT_SECS))
             })
+            // The only connection setup timeout, covering dials and inbound upgrades
+            .with_connection_timeout(Duration::from_secs(dial_timeout_secs))
             .build();
 
         info!("Local peer id: {}", swarm.local_peer_id());
@@ -792,6 +793,7 @@ mod tests {
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
     use libp2p::core::Endpoint;
+    use libp2p::core::transport::timeout::TransportTimeoutError;
     use libp2p::core::transport::{DialOpts as TransportDialOpts, PortUse, Transport};
     use libp2p::ping::Failure;
     use libp2p::swarm::{ConnectionId, DialError, SwarmEvent};
@@ -1106,6 +1108,68 @@ mod tests {
                 .await
                 .is_err(),
             "No TCP connection should reach a blocked IP, dial error: {dial_error}"
+        );
+    }
+
+    /// A peer that accepts TCP but never answers the protocol handshake
+    /// makes the dial fail at dial_timeout_secs, set on the swarm with
+    /// with_connection_timeout in place of the libp2p builder default of
+    /// 10 seconds. A 2s setting keeps the test short and still fails if
+    /// the default is back in force.
+    #[tokio::test]
+    async fn test_dial_times_out_at_dial_timeout_secs_not_builder_default() {
+        //* Silent peer: accepts the TCP connection, then holds it without
+        //* ever answering multistream-select, so only a timeout ends the dial
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent_peer = tokio::spawn(async move {
+            let (_held_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let mut config = build_test_config("", None);
+        config.network.dial_peers = vec![format!("/ip4/127.0.0.1/tcp/{port}")];
+        config.network.dial_timeout_secs = 2;
+        let start = Instant::now();
+        let mut node = build_test_node(config);
+
+        //* Wait at most 5s for the dial error. A swarm still on the 10s
+        //* builder default would not fail the dial in time, so the test fails
+        let dial_error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::OutgoingConnectionError { error, .. }) =
+                    node.swarm.next().await
+                {
+                    return error;
+                }
+            }
+        })
+        .await
+        .expect("Dial should time out at dial_timeout_secs, before the 10s builder default");
+        let elapsed = start.elapsed();
+        silent_peer.abort();
+
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "Dial failed after {elapsed:?}, before dial_timeout_secs of 2s: {dial_error}"
+        );
+
+        //* The dial must end in the transport timeout, not in some other
+        //* handshake failure that happens to land inside the window
+        let DialError::Transport(transport_errors) = &dial_error else {
+            panic!("Expected a transport dial error, got: {dial_error}");
+        };
+        assert_eq!(transport_errors.len(), 1, "Dial error: {dial_error}");
+        let (_, TransportError::Other(io_error)) = &transport_errors[0] else {
+            panic!("Expected a transport upgrade error, got: {dial_error}");
+        };
+        //* The builder's OrTransport makes the boxed error a
+        //* TransportTimeoutError<Either<..>>, so compare against the Timeout
+        //* variant's own text instead of downcasting to that type
+        let expected_timeout = TransportTimeoutError::<io::Error>::Timeout.to_string();
+        assert_eq!(
+            io_error.get_ref().map(|error| error.to_string()),
+            Some(expected_timeout),
+            "Expected a transport timeout, got: {dial_error}"
         );
     }
 
