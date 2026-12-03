@@ -82,7 +82,7 @@ connection stays up and notifications keep arriving until Ctrl-C:
 The subscribe answers with the confirmed tip:
 
 ----
-{"jsonrpc":"2.0","id":2,"result":{"height":<tip>,"hex":"<share header hex>"}}
+{"jsonrpc":"2.0","id":2,"result":{"height":<tip>,"hex":"<80-byte header hex>"}}
 ----
 
 Each later tip change is pushed as a notification, without an `id`:
@@ -95,7 +95,10 @@ Notifications pause while the node is not current (confirmed tip older
 than 300 seconds) and resume with the latest tip once it catches up.
 
 Fetch the header at a height, to compare with a subscribe result. The
-hex is a consensus-encoded `ShareHeader`, not an 80-byte bitcoin header:
+hex is an 80-byte header in bitcoin's format: the parent share hash, a
+merkle root over the share's transactions, the share's time and target,
+and a fixed version and nonce. The share's proof of work is not in it.
+Shares whose bodies are pruned have no header to serve:
 
 [source,bash]
 ----

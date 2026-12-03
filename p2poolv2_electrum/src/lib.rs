@@ -7,6 +7,7 @@
 
 mod connection;
 pub mod error;
+mod header;
 mod methods;
 mod protocol;
 mod session;
