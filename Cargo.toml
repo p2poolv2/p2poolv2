@@ -56,6 +56,8 @@ libp2p = { version = "0.57", features = [
 ] }
 tokio = { version = "1.47.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
 futures = "0.3"
+# Same version and features libp2p-dns uses, so no second copy is built.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = { version = "0.2.3" }

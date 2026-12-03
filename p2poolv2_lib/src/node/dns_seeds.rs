@@ -15,13 +15,13 @@
 use super::{SwarmSend, address_filter};
 use crate::config::Chain;
 use futures::stream::{FuturesUnordered, StreamExt};
+use hickory_resolver::TokioResolver;
 use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::net::lookup_host;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -96,28 +96,57 @@ pub(crate) fn dns_seed_delay(dial_peers_configured: bool) -> Duration {
 /// the node actor to dial each unique address as soon as its seed finishes.
 /// DNS lookups never run on the actor loop; if the actor has stopped, the
 /// task exits early and cancels remaining lookups.
+///
+/// Seeds are resolved with the same hickory resolver, configured from
+/// /etc/resolv.conf, that the libp2p DNS transport uses for `/dns`
+/// dial_peers, so both agree on how names resolve. Hickory lookups are
+/// async, so a timed-out or cancelled lookup leaves no blocking thread
+/// behind. When the system DNS configuration cannot be loaded, the node
+/// warns and skips the seeds, as `/dns` dials also fail then.
 pub(crate) fn spawn_dns_seed_dials<C: Send + 'static>(
     seeds: DnsSeeds,
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
 ) {
     tokio::spawn(async move {
-        dial_dns_seeds_with(seeds, swarm_tx, |hostname, port| {
-            lookup_host((hostname, port))
-        })
-        .await;
+        match TokioResolver::builder_tokio().and_then(|builder| builder.build()) {
+            Ok(resolver) => {
+                dial_dns_seeds_with(seeds, swarm_tx, |hostname, port| {
+                    lookup_seed_addresses(&resolver, hostname, port)
+                })
+                .await;
+            }
+            Err(error) => {
+                warn!("Skipping DNS seeds, cannot load system DNS configuration: {error}");
+            }
+        }
     });
+}
+
+/// Looks up the A and AAAA records of a seed hostname and pairs each IP
+/// with the seed network's P2P `port`.
+async fn lookup_seed_addresses(
+    resolver: &TokioResolver,
+    hostname: &str,
+    port: u16,
+) -> io::Result<impl Iterator<Item = SocketAddr>> {
+    let lookup = resolver
+        .lookup_ip(hostname)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(lookup
+        .into_iter()
+        .map(move |ip_address| SocketAddr::new(ip_address, port)))
 }
 
 /// Resolves every seed hostname in parallel using `lookup` and sends each
 /// unique routable address to `swarm_tx` as its seed resolves, so a slow or
-/// unresponsive seed does not delay dialing peers from faster seeds.
+/// unresponsive seed does not delay dialing peers from faster seeds. Stops
+/// without awaiting the remaining lookups once `swarm_tx` is closed.
 ///
-/// Seeds are resolved with getaddrinfo (via `lookup_host` in production), not
-/// dialed as `/dns` addresses through the libp2p DNS transport (hickory) that
-/// dial_peers use: a `/dns` dial stops at the first IP that connects, while a
-/// seed must yield every A record so the node can connect to many peers. The
-/// two resolvers can disagree on names that only nsswitch knows (mDNS, NSS
-/// plugins).
+/// Seeds are resolved here rather than dialed as `/dns` addresses through
+/// the libp2p DNS transport: a `/dns` dial stops at the first IP that
+/// connects, while a seed must yield every A record so the node can connect
+/// to many peers.
 async fn dial_dns_seeds_with<C, Lookup, LookupFuture, Resolved>(
     seeds: DnsSeeds,
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
@@ -136,23 +165,26 @@ async fn dial_dns_seeds_with<C, Lookup, LookupFuture, Resolved>(
 
     let mut queued_addresses =
         HashSet::with_capacity(seeds.hostnames.len() * MAX_ADDRESSES_PER_SEED);
-    while let Some(addresses) = pending_lookups.next().await {
-        for address in addresses {
-            if queued_addresses.insert(address.clone())
-                && let Err(error) = swarm_tx.send(SwarmSend::Dial(address)).await
-            {
-                debug!("Node actor stopped before DNS seed dial: {error}");
-                return;
-            }
+    let mut channel_open = true;
+    while channel_open && let Some(addresses) = pending_lookups.next().await {
+        let mut new_addresses = addresses
+            .into_iter()
+            .filter(|address| queued_addresses.insert(address.clone()));
+        while channel_open && let Some(address) = new_addresses.next() {
+            channel_open = swarm_tx.send(SwarmSend::Dial(address)).await.is_ok();
         }
     }
-    info!("Queued {} DNS seed dial requests", queued_addresses.len());
+    if channel_open {
+        info!("Queued {} DNS seed dial requests", queued_addresses.len());
+    } else {
+        debug!("Node actor stopped before DNS seed dials were queued");
+    }
 }
 
 /// Awaits the `lookup` for one seed hostname, giving up after
-/// DNS_SEED_LOOKUP_TIMEOUT_SECS, and returns at most MAX_ADDRESSES_PER_SEED
-/// routable addresses. Duplicates are left to the caller, which
-/// deduplicates addresses across seeds.
+/// DNS_SEED_LOOKUP_TIMEOUT_SECS (dropping the lookup cancels it), and
+/// returns at most MAX_ADDRESSES_PER_SEED routable addresses. Duplicates
+/// are left to the caller, which deduplicates addresses across seeds.
 async fn resolve_dns_seed(
     hostname: &str,
     lookup: impl Future<Output = io::Result<impl Iterator<Item = SocketAddr>>>,

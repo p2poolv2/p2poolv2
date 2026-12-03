@@ -3127,6 +3127,7 @@ dependencies = [
  "dashmap",
  "futures",
  "hex",
+ "hickory-resolver",
  "hmac",
  "libp2p",
  "mockall",
