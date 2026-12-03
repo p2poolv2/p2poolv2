@@ -161,6 +161,25 @@ p2poolv2_cli gen-auth myuser           # auto-generate password
 p2poolv2_cli gen-auth myuser mypass    # use provided password
 ```
 
+### wallet
+
+Descriptor wallet commands. Does not require a running node or config
+file.
+
+Each command uses one wallet file, by default
+`~/.local/share/p2poolv2/<network>/wallet.sqlite` on Linux and macOS.
+
+```sh
+p2poolv2_cli wallet <command>                                   # testnet5 wallet, default location
+p2poolv2_cli wallet <command> --network signet                  # signet wallet, default location
+p2poolv2_cli wallet <command> --wallet /path/to/wallet.sqlite   # wallet file at another path
+```
+
+`P2POOLV2_WALLET` and `P2POOLV2_WALLET_NETWORK` set the same options.
+Networks are `main`, `testnet4`, `testnet5`, `signet` or `regtest`. A
+wallet file from another network is refused. Set `XDG_DATA_HOME` to keep
+wallets outside `~/.local/share`.
+
 ## Viewing DOT output
 
 The `--dot` flag (available on `shares` and `candidates` in `--db-path`
