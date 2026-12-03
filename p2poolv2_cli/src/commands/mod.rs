@@ -17,6 +17,7 @@ pub mod pplns_shares;
 pub mod share;
 pub mod shares;
 pub mod transactions;
+pub mod wallet;
 
 use crate::commands;
 use bitcoin::Network;
