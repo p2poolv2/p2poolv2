@@ -8,6 +8,8 @@
 //! a connection handler over an in-memory duplex stream, and a line
 //! oriented client for either.
 
+#![cfg_attr(not(test), expect(dead_code))]
+
 use crate::connection::handle_connection;
 use crate::error::ElectrumServerError;
 use crate::protocol::{METHOD_NOT_FOUND, RpcError};
@@ -68,7 +70,7 @@ pub(crate) fn test_config() -> ElectrumConfig {
 /// whose times count up to now, so `is_current()` holds. Like
 /// `build_confirmed_test_chain`, every block carries its own funding
 /// transaction. Returns the blocks indexed by height, genesis at 0.
-pub(crate) async fn build_current_test_chain(
+pub async fn build_current_test_chain(
     chain_store_handle: &ChainStoreHandle,
     length: usize,
 ) -> Vec<ShareBlock> {
@@ -129,7 +131,7 @@ pub(crate) fn ping_only_dispatch(method: &str, _params: &Value) -> Result<Value,
 
 /// Spawn `run_server` with `test_config` and wait until it is listening.
 /// The server task owns its monitoring channel, which no test sends on.
-pub(crate) async fn start_test_server(
+pub async fn start_test_server(
     chain_store_handle: ChainStoreHandle,
     shutdown: CancellationToken,
 ) -> (SocketAddr, JoinHandle<Result<(), ElectrumServerError>>) {
@@ -194,13 +196,13 @@ pub(crate) fn spawn_test_connection(
 }
 
 /// A wallet stand-in that writes request lines and reads response lines.
-pub(crate) struct TestClient<R = OwnedReadHalf, W = OwnedWriteHalf> {
+pub struct TestClient<R = OwnedReadHalf, W = OwnedWriteHalf> {
     lines: Lines<BufReader<R>>,
     writer: W,
 }
 
 impl TestClient {
-    pub(crate) async fn connect(address: SocketAddr) -> Self {
+    pub async fn connect(address: SocketAddr) -> Self {
         let (reader, writer) = TcpStream::connect(address).await.unwrap().into_split();
         Self::new(reader, writer)
     }
@@ -239,7 +241,7 @@ where
 
     /// Send one request line and parse the response. Panics if the
     /// connection closes or the response is not JSON.
-    pub(crate) async fn call(&mut self, line: &str) -> Value {
+    pub async fn call(&mut self, line: &str) -> Value {
         let response = self
             .request(line)
             .await
