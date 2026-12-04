@@ -614,7 +614,13 @@ impl Decodable for RawMessage {
             return Err(encode::Error::ParseFailed("Checksum mismatch"));
         }
 
-        let payload = Message::consensus_decode(&mut &payload_bytes[..])?;
+        let mut payload_reader = &payload_bytes[..];
+        let payload = Message::consensus_decode(&mut payload_reader)?;
+        if !payload_reader.is_empty() {
+            return Err(encode::Error::ParseFailed(
+                "Trailing bytes after P2P message",
+            ));
+        }
 
         Ok(RawMessage {
             payload_len,
@@ -748,6 +754,24 @@ mod tests {
         encoded[4] ^= 0xFF;
 
         // Decoding should fail
+        let result = RawMessage::consensus_decode(&mut &encoded[..]);
+        assert!(result.is_err());
+    }
+
+    /// A raw message with a correct checksum over a valid message plus an
+    /// extra byte fails to decode.
+    #[test]
+    fn test_raw_message_rejects_trailing_payload_bytes() {
+        let raw = RawMessage::new(Message::Ack);
+        let mut encoded = Vec::new();
+        raw.consensus_encode(&mut encoded).unwrap();
+
+        encoded.push(0xff);
+        let payload_len = (encoded.len() - 8) as u32;
+        encoded[..4].copy_from_slice(&payload_len.to_le_bytes());
+        let checksum = sha256d::Hash::hash(&encoded[8..]);
+        encoded[4..8].copy_from_slice(&checksum[..4]);
+
         let result = RawMessage::consensus_decode(&mut &encoded[..]);
         assert!(result.is_err());
     }
