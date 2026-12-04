@@ -57,6 +57,8 @@
             (craneLib.fileset.commonCargoSources unfilteredRoot)
             # Include .dat genesis files so include_bytes! can find them at build time.
             (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_lib/src/shares/genesis)
+            # include api static files
+            (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_api/static)
           ];
         };
 
@@ -86,6 +88,15 @@
             cargoExtraArgs = "-p p2poolv2_node";
             version = workspaceVersion;
             doCheck = false;
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+
+            postInstall = ''
+              # copy the static files into the output
+              mkdir -p $out/share/p2poolv2
+              cp -r p2poolv2_api/static $out/share/p2poolv2/static
+              # --set-default: a user-supplied P2POOL_STATIC_DIR still wins
+              wrapProgram $out/bin/p2poolv2 --set-default P2POOL_STATIC_DIR $out/share/p2poolv2/static
+            '';
           }
         );
 
