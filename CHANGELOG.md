@@ -61,6 +61,9 @@ so nodes don't all have to upgrade at the same time.
 
 ### Added
 
+- Opt-in onion-only P2P transport with `network.onlynet = ["onion"]` and
+  `network.proxy`. Outbound dials use Tor format-zero stream isolation with a
+  unique nonce per dial.
 - Testnet5 DNS seed `seed.p2pool.testnet5.roose.io`.
 - `/found_blocks` API endpoint listing the bitcoin blocks found by the
   pool. It has a `num` parameter (default 10, at most 100). A new a
@@ -92,6 +95,10 @@ so nodes don't all have to upgrade at the same time.
 
 ### Changed
 
+- Configuration loading rejects unknown top-level sections and unknown
+  `[network]` fields instead of silently ignoring misspellings. Operators
+  carrying old configurations must remove the obsolete
+  `rate_limit_window_secs` and `peer_inactivity_timeout_secs` network keys.
 - Bitcoin RPC configuration and client debug output omit the endpoint URL and
   credentials.
 
