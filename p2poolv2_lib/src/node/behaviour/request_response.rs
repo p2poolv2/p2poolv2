@@ -209,8 +209,15 @@ impl ConsensusCodec {
             ));
         }
 
-        let message = Message::consensus_decode_with_version(version, &mut &payload_bytes[..])
+        let mut payload = &payload_bytes[..];
+        let message = Message::consensus_decode_with_version(version, &mut payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if !payload.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Trailing bytes after P2P message",
+            ));
+        }
 
         Ok(message)
     }
@@ -312,9 +319,10 @@ mod tests {
     use crate::shares::share_block::ShareBlock;
     use bitcoin::BlockHash;
     use bitcoin::consensus::{Decodable, Encodable};
-    use bitcoin::hashes::Hash;
+    use bitcoin::hashes::{Hash, sha256d};
     use libp2p::futures::io::Cursor;
     use libp2p::request_response::Codec;
+    use std::io::ErrorKind;
     use std::str::FromStr;
 
     /// The prologue must stay byte-identical to the string v0.18 nodes use,
@@ -518,5 +526,36 @@ mod tests {
         raw.consensus_encode(&mut encoded).unwrap();
         let decoded = RawMessage::consensus_decode(&mut &encoded[..]).unwrap();
         assert_eq!(decoded.into_payload(), message);
+    }
+
+    /// A frame whose checksum covers a valid message plus an extra byte is
+    /// rejected instead of decoding the message and ignoring the byte.
+    #[tokio::test]
+    async fn test_codec_rejects_trailing_payload_bytes() {
+        let genesis_hash = ShareBlock::build_genesis_for_network(Chain::Signet)
+            .unwrap()
+            .block_hash();
+        let protocol =
+            P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
+        let mut codec = ConsensusCodec;
+        let mut stream = Cursor::new(Vec::new());
+
+        codec
+            .write_request(&protocol, &mut stream, Message::Ack)
+            .await
+            .unwrap();
+
+        let mut frame = stream.into_inner();
+        frame.push(0xff);
+        let payload_len = (frame.len() - 8) as u32;
+        frame[..4].copy_from_slice(&payload_len.to_le_bytes());
+        let checksum = sha256d::Hash::hash(&frame[8..]);
+        frame[4..8].copy_from_slice(&checksum[..4]);
+
+        let error = codec
+            .read_request(&protocol, &mut Cursor::new(frame))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 }
