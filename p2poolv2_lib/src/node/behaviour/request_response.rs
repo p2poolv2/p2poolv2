@@ -308,9 +308,10 @@ mod tests {
         kad_protocol_string, network_prologue, request_response_protocol_string,
     };
     use crate::config::Chain;
-    use crate::node::messages::{GetShareHeaders, Message};
+    use crate::node::messages::{GetShareHeaders, Message, RawMessage};
     use crate::shares::share_block::ShareBlock;
     use bitcoin::BlockHash;
+    use bitcoin::consensus::{Decodable, Encodable};
     use bitcoin::hashes::Hash;
     use libp2p::futures::io::Cursor;
     use libp2p::request_response::Codec;
@@ -491,5 +492,31 @@ mod tests {
         let decoded = codec.read_request(&protocol, &mut stream).await.unwrap();
 
         assert_eq!(decoded, message);
+    }
+
+    #[tokio::test]
+    async fn test_valid_message_decodes_on_both_framed_paths() {
+        let genesis_hash = ShareBlock::build_genesis_for_network(Chain::Signet)
+            .unwrap()
+            .block_hash();
+        let protocol =
+            P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
+        let message = Message::Ack;
+        let mut codec = ConsensusCodec;
+        let mut stream = Cursor::new(Vec::new());
+
+        codec
+            .write_request(&protocol, &mut stream, message.clone())
+            .await
+            .unwrap();
+        stream.set_position(0);
+        let decoded = codec.read_request(&protocol, &mut stream).await.unwrap();
+        assert_eq!(decoded, message);
+
+        let raw = RawMessage::new(message.clone());
+        let mut encoded = Vec::new();
+        raw.consensus_encode(&mut encoded).unwrap();
+        let decoded = RawMessage::consensus_decode(&mut &encoded[..]).unwrap();
+        assert_eq!(decoded.into_payload(), message);
     }
 }
