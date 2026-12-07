@@ -17,11 +17,11 @@ pub mod pplns_shares;
 pub mod share;
 pub mod shares;
 pub mod transactions;
+pub mod wallet;
 
 use crate::commands;
-use bitcoin::Network;
 use clap::{ArgGroup, Parser, Subcommand};
-use p2poolv2_lib::config::Config;
+use p2poolv2_lib::config::{Chain, Config};
 use std::error::Error;
 use std::path::Path;
 
@@ -136,9 +136,10 @@ pub enum Commands {
     Address {
         /// Taproot output key, hex. Omit to read it from stdin.
         witness_program: Option<String>,
-        /// Network whose prefix to encode under: main, testnet4, signet or regtest
-        #[arg(short, long, value_parser = commands::address::parse_network)]
-        network: Network,
+        /// Network whose prefix to encode under: main, testnet4, testnet5,
+        /// signet or regtest
+        #[arg(short, long, value_parser = commands::address::parse_share_chain)]
+        network: Chain,
     },
     /// Generate API authentication credentials (salt, password, HMAC)
     GenAuth {
@@ -197,7 +198,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             witness_program,
             network,
         }) => {
-            commands::address::execute(witness_program.clone(), *network)?;
+            commands::address::execute(witness_program.clone(), network.bitcoin_network())?;
         }
         Some(Commands::GenAuth { username, password }) => {
             commands::gen_auth::execute(username.clone(), password.clone())?;
