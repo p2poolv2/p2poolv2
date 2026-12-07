@@ -54,7 +54,7 @@ bitcoindrpc = { path = "../bitcoindrpc" }
 p2poolv2_config = { path = "../p2poolv2_config" }
 dashmap = { workspace = true }
 uint = { workspace = true }
-rlimit = "0.11.0"
+rlimit = "0.12.0"
 tokio-rustls = { workspace = true }
 
 [dev-dependencies]
