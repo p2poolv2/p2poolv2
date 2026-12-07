@@ -22,3 +22,5 @@ mod stratum_server_test;
 mod sync_scenarios_test;
 #[cfg(test)]
 mod test_api_server_health_check;
+#[cfg(test)]
+mod wallet_electrum_test;

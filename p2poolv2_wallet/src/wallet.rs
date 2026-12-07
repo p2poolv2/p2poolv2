@@ -35,7 +35,8 @@ const DATABASE_FILE_MODE: u32 = 0o600;
 pub struct ChainIdentity {
     /// Network of the wallet's addresses and descriptor keys.
     pub network: Network,
-    /// Hash of the share chain genesis block.
+    /// Hash of the share chain's genesis header as the Electrum server serves
+    /// it, the hash an Electrum client computes for height 0.
     pub sharechain_genesis_hash: BlockHash,
 }
 
