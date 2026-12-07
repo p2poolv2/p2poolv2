@@ -588,7 +588,8 @@ impl Encodable for RawMessage {
     }
 }
 
-/// Decodes the newest protocol version's layout.
+/// Decodes the newest protocol version's layout. A payload with bytes left
+/// over after the message is rejected with `ParseFailed`.
 impl Decodable for RawMessage {
     fn consensus_decode<R: Read + ?Sized>(r: &mut R) -> Result<Self, encode::Error> {
         // Read header
@@ -773,7 +774,12 @@ mod tests {
         encoded[4..8].copy_from_slice(&checksum[..4]);
 
         let result = RawMessage::consensus_decode(&mut &encoded[..]);
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(encode::Error::ParseFailed(
+                "Trailing bytes after P2P message"
+            ))
+        ));
     }
 
     /// The largest legitimate message -- a full `ShareHeaders` response of

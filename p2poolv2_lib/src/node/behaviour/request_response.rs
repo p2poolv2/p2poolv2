@@ -162,7 +162,9 @@ pub struct ConsensusCodec;
 
 impl ConsensusCodec {
     /// Read one framed message, decoding the payload in the layout of the
-    /// stream's protocol `version`.
+    /// stream's protocol `version`. A payload with bytes left over after the
+    /// message is rejected as `InvalidData`, so each message has exactly one
+    /// accepted wire encoding.
     async fn read_message<T>(&self, version: ProtocolVersion, io: &mut T) -> io::Result<Message>
     where
         T: AsyncRead + Unpin + Send,
@@ -315,11 +317,12 @@ mod tests {
         kad_protocol_string, network_prologue, request_response_protocol_string,
     };
     use crate::config::Chain;
-    use crate::node::messages::{GetShareHeaders, Message, RawMessage};
+    use crate::node::messages::{GetShareHeaders, Message, RawMessage, ShareHeaderBatch};
     use crate::shares::share_block::ShareBlock;
-    use bitcoin::BlockHash;
+    use crate::test_utils::TestShareBlockBuilder;
     use bitcoin::consensus::{Decodable, Encodable};
     use bitcoin::hashes::{Hash, sha256d};
+    use bitcoin::{BlockHash, TxMerkleNode};
     use libp2p::futures::io::Cursor;
     use libp2p::request_response::Codec;
     use std::io::ErrorKind;
@@ -557,5 +560,61 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "Trailing bytes after P2P message");
+    }
+
+    /// A `ShareHeaders` response, decoded through a size-limited reader,
+    /// consumes its whole payload, so the trailing-byte check accepts it.
+    #[tokio::test]
+    async fn test_codec_share_headers_response_round_trips() {
+        let genesis_hash = ShareBlock::build_genesis_for_network(Chain::Signet)
+            .unwrap()
+            .block_hash();
+        let protocol =
+            P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
+        let first = TestShareBlockBuilder::new().nonce(1).build().header;
+        let second = TestShareBlockBuilder::new().nonce(2).build().header;
+        let branch = vec![
+            TxMerkleNode::from_byte_array([0x42; 32]),
+            TxMerkleNode::from_byte_array([0x43; 32]),
+        ];
+        let message = Message::ShareHeaders(ShareHeaderBatch::from_headers_with_branches(vec![
+            (first, branch),
+            (second, Vec::new()),
+        ]));
+        let mut codec = ConsensusCodec;
+        let mut stream = Cursor::new(Vec::new());
+
+        codec
+            .write_response(&protocol, &mut stream, message.clone())
+            .await
+            .unwrap();
+        stream.set_position(0);
+        let decoded = codec.read_response(&protocol, &mut stream).await.unwrap();
+
+        assert_eq!(decoded, message);
+    }
+
+    /// A `ShareBlock` response consumes its whole payload, so the
+    /// trailing-byte check accepts it.
+    #[tokio::test]
+    async fn test_codec_share_block_response_round_trips() {
+        let genesis_hash = ShareBlock::build_genesis_for_network(Chain::Signet)
+            .unwrap()
+            .block_hash();
+        let protocol =
+            P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
+        let message = Message::ShareBlock(TestShareBlockBuilder::new().build());
+        let mut codec = ConsensusCodec;
+        let mut stream = Cursor::new(Vec::new());
+
+        codec
+            .write_response(&protocol, &mut stream, message.clone())
+            .await
+            .unwrap();
+        stream.set_position(0);
+        let decoded = codec.read_response(&protocol, &mut stream).await.unwrap();
+
+        assert_eq!(decoded, message);
     }
 }
