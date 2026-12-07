@@ -13,9 +13,9 @@
 //! also for a wallet file given by path: opening a wallet refuses a file that
 //! belongs to another network.
 
+use crate::commands::address::parse_share_chain;
 use clap::{Args, ValueHint};
 use p2poolv2_lib::config::Chain;
-use p2poolv2_wallet::expected_hrp;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -38,7 +38,7 @@ pub struct WalletArgs {
     pub wallet: Option<PathBuf>,
     /// Network of the wallet: main, testnet4, testnet5, signet or regtest
     /// (default: testnet5)
-    #[arg(short, long, env = "P2POOLV2_WALLET_NETWORK", value_parser = parse_wallet_chain)]
+    #[arg(short, long, env = "P2POOLV2_WALLET_NETWORK", value_parser = parse_share_chain)]
     pub network: Option<Chain>,
 }
 
@@ -91,20 +91,6 @@ fn default_wallet_path(
             .join(chain.as_str())
             .join(DEFAULT_WALLET_FILE_NAME)
     })
-}
-
-/// Accept the networks that have a share chain wallet, the ones with a share
-/// chain address prefix: main, testnet4, testnet5, signet and regtest.
-pub fn parse_wallet_chain(value: &str) -> Result<Chain, String> {
-    value
-        .parse::<Chain>()
-        .ok()
-        .filter(|chain| expected_hrp(chain.bitcoin_network()).is_ok())
-        .ok_or_else(|| {
-            format!(
-                "unknown network '{value}', expected main, testnet4, testnet5, signet or regtest"
-            )
-        })
 }
 
 #[cfg(test)]
@@ -196,21 +182,6 @@ mod tests {
         };
 
         assert_eq!(wallet_args.resolve().unwrap().chain, Chain::Main);
-    }
-
-    #[test]
-    fn parse_wallet_chain_accepts_main() {
-        assert_eq!(parse_wallet_chain("main").unwrap(), Chain::Main);
-    }
-
-    #[test]
-    fn parse_wallet_chain_refuses_testnet3() {
-        assert!(parse_wallet_chain("test").is_err());
-    }
-
-    #[test]
-    fn parse_wallet_chain_refuses_an_unknown_name() {
-        assert!(parse_wallet_chain("mainnet").is_err());
     }
 
     #[test]

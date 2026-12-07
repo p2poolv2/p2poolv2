@@ -77,14 +77,14 @@ curl -s https://lapis.erisian.com.au/chain.json | jq -r '.blocks[].block' |
 
 ### Getting a share chain address
 
-Testnet5 uses testnet4's address formats, so the encoder takes `testnet4`
-and the result starts with `tp2pool1`:
+Testnet5 uses testnet4's address formats, so the result starts with
+`tp2pool1`:
 
 ```sh
 ADDR=$(bitcoin-cli -testnet5 getnewaddress "p2pool share owner" bech32m)
 bitcoin-cli -testnet5 getaddressinfo "$ADDR"    # check "ismine" and "solvable"
 bitcoin-cli -testnet5 getaddressinfo "$ADDR" | jq -r .witness_program \
-  | p2poolv2_cli address --network testnet4
+  | p2poolv2_cli address --network testnet5
 ```
 
 Use the address either on the node, as `[stratum] miner_address` in the

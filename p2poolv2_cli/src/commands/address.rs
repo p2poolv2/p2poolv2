@@ -14,21 +14,31 @@
 use bitcoin::Network;
 use bitcoin::hex::FromHex;
 use bitcoin::secp256k1::XOnlyPublicKey;
-use p2poolv2_wallet::Address;
+use p2poolv2_lib::config::Chain;
+use p2poolv2_wallet::{Address, expected_hrp};
 use std::error::Error;
 use std::io::Read;
 
 /// Length of a taproot output key, the only witness program this encodes.
 const OUTPUT_KEY_LENGTH: usize = 32;
 
-/// Parse a network the way the config and `bitcoin-cli -chain=` name it.
+/// Parse a network the way the config and `bitcoin-cli -chain=` name it,
+/// accepting only those with a share chain address prefix: main, testnet4,
+/// testnet5, signet and regtest.
 ///
-/// Used as a clap value parser, so the error names the accepted values rather
-/// than leaving a typo to fail as an unknown network.
-pub fn parse_network(value: &str) -> Result<Network, String> {
-    Network::from_core_arg(value).map_err(|_| {
-        format!("unknown network '{value}', expected main, testnet4, signet or regtest")
-    })
+/// Used as a clap value parser by the address and wallet commands, so the
+/// error names the accepted values rather than leaving a typo to fail as an
+/// unknown network.
+pub fn parse_share_chain(value: &str) -> Result<Chain, String> {
+    value
+        .parse::<Chain>()
+        .ok()
+        .filter(|chain| expected_hrp(chain.bitcoin_network()).is_ok())
+        .ok_or_else(|| {
+            format!(
+                "unknown network '{value}', expected main, testnet4, testnet5, signet or regtest"
+            )
+        })
 }
 
 /// Build the share chain address for a taproot output key on `network`.
@@ -151,20 +161,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_core_chain_name_for_signet() {
-        assert_eq!(parse_network("signet").unwrap(), Network::Signet);
+    fn parse_share_chain_accepts_main() {
+        assert_eq!(parse_share_chain("main").unwrap(), Chain::Main);
     }
 
     #[test]
-    fn parses_main_as_the_bitcoin_network() {
-        assert_eq!(parse_network("main").unwrap(), Network::Bitcoin);
+    fn parse_share_chain_accepts_testnet5() {
+        assert_eq!(parse_share_chain("testnet5").unwrap(), Chain::Testnet5);
     }
 
     #[test]
-    fn rejects_an_unknown_network_name_by_listing_the_accepted_ones() {
-        let error = parse_network("mainnet").unwrap_err();
+    fn parse_share_chain_refuses_testnet3_which_has_no_prefix() {
+        assert!(parse_share_chain("test").is_err());
+    }
+
+    #[test]
+    fn parse_share_chain_refuses_an_unknown_name_by_listing_the_accepted_ones() {
+        let error = parse_share_chain("mainnet").unwrap_err();
         assert!(
-            error.contains("expected main, testnet4, signet or regtest"),
+            error.contains("expected main, testnet4, testnet5, signet or regtest"),
             "{error}"
         );
     }
