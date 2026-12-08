@@ -102,7 +102,7 @@ rand = "0.10"
 temp-env = "0.3.6"
 test-log = { version = "0.2.17", features = ["trace"] }
 tokio-rustls = "0.26"
-rcgen = "0.13"
+rcgen = "0.14"
 
 # Temporary: bdk_chain with a widened rusqlite range, so rusqlite 0.41
 # (bundled SQLite 3.54) can resolve RUSTSEC-2026-0459. Drop once a

@@ -2485,7 +2485,7 @@ mod stratum_server_tests {
         let cert_path = certificate_directory.path().join("cert.pem");
         let key_path = certificate_directory.path().join("key.pem");
         std::fs::write(&cert_path, certified.cert.pem()).unwrap();
-        std::fs::write(&key_path, certified.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
         let tls_config = StratumTlsConfig::load(12402, cert_path, key_path).unwrap();
 
         let mut server = StratumServerBuilder::default()

@@ -346,7 +346,7 @@ mod test_utils {
         let cert_path = directory.join(format!("{file_stem}.pem"));
         let key_path = directory.join(format!("{file_stem}.key"));
         fs::write(&cert_path, certified.cert.pem()).unwrap();
-        fs::write(&key_path, certified.key_pair.serialize_pem()).unwrap();
+        fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
         (cert_path, key_path, certified.cert.der().as_ref().to_vec())
     }
 
