@@ -75,5 +75,23 @@ cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```
 
+You can also simply run `just preflight` which captures all of the above.
+
 Your patch must not lower the project's test coverage as measured by
 CI. Add tests for the code you add or change.
+
+## Authors File
+
+Constributors are responsible for adding themselves to the AUTHORS
+file. Maintainers are not responsible for doing so.
+
+## Development Environment
+
+The repo [README](README.adoc) provides a way to setup your
+development environment.
+
+If you are more comfortable with Docker, the [Docker
+README](docker/README.adoc) provides details on setting up a
+development environment.
+
+For Nix users, we have a [flake.nix](flake.nix) file to get you started.
