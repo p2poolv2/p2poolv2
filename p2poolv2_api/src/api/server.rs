@@ -1144,6 +1144,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(target_os = "macos", ignore)] // macOS doesn't support two localhost addresses
     async fn test_bind_addresses_shares_ephemeral_port_across_addresses() {
         let addresses = [
             SocketAddr::from(([127, 0, 0, 1], 0)),
