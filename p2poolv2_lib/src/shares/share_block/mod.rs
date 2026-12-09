@@ -30,6 +30,12 @@ pub use share_transaction::{
 };
 use std::error::Error;
 
+/// Merkle root over a share block's transaction ids in block order, coinbase
+/// first. Returns `None` when there are no transaction ids.
+pub(crate) fn merkle_root_of_txids(txids: impl Iterator<Item = Txid>) -> Option<TxMerkleNode> {
+    bitcoin::merkle_tree::calculate_root(txids).map(TxMerkleNode::from)
+}
+
 /// The maximum target a share needs to have to be a valid share.
 pub const MAX_POOL_TARGET: u32 = 0x1b384bd7;
 
@@ -416,14 +422,15 @@ impl ShareBlock {
     /// Computed rather than carried on the header: the header binds the
     /// transactions through its proof's `share_witness_root` and the share
     /// coinbase it implies, so a stored root would add nothing the proof of
-    /// work holds to. Returns `None` for a block with no transactions.
+    /// work holds to. The store keeps a copy in `BlockMerkleRoot` only so
+    /// the root outlives the pruned transactions. Returns `None` for a block
+    /// with no transactions.
     pub fn merkle_root(&self) -> Option<TxMerkleNode> {
-        bitcoin::merkle_tree::calculate_root(
+        merkle_root_of_txids(
             self.transactions
                 .iter()
                 .map(|transaction| transaction.compute_txid()),
         )
-        .map(TxMerkleNode::from)
     }
 
     /// Build a genesis share block for a given chain

@@ -6,6 +6,7 @@ use super::block_tx_metadata::BlockMetadata;
 use super::{ColumnFamily, Store, writer::StoreError};
 use crate::shares::share_block::{
     MerkleBranches, ShareBlock, ShareHeader, ShareTransaction, Txids, is_terminal_blockhash,
+    merkle_root_of_txids,
 };
 use crate::store::block_tx_metadata::ChainMembership;
 use crate::store::block_tx_metadata::Status::{BlockValid, HeaderValid, Invalid, Pending};
@@ -13,6 +14,7 @@ use crate::store::transaction_store::{BLOCK_TXIDS_SUFFIX, BlockTransactionIds, t
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
 use bitcoin::TxMerkleNode;
+use bitcoin::Txid;
 use bitcoin::consensus::{self, Encodable, encode};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, error};
@@ -25,9 +27,10 @@ impl Store {
     /// target, whose body would be deleted again; this also closes the race
     /// between a block passing the receiver's check and a prune committing.
     /// Stores the header in the Header CF, transaction indexes in
-    /// BlockTxids CF, template merkle branches in TemplateMerkleBranches
-    /// CF, and the bitcoin coinbase in BitcoinCoinbase CF. All writes are
-    /// done in a single atomic batch.
+    /// BlockTxids CF, the merkle root over the transaction ids in
+    /// BlockMerkleRoot CF, template merkle branches in
+    /// TemplateMerkleBranches CF, and the bitcoin coinbase in
+    /// BitcoinCoinbase CF. All writes are done in a single atomic batch.
     pub fn add_share_block(
         &self,
         share: &ShareBlock,
@@ -64,7 +67,9 @@ impl Store {
         // Store block -> txids index
         self.add_block_transaction_ids(&blockhash, &block_transaction_ids, batch)?;
 
-        self.add_txids_to_blocks_index(&blockhash, &Txids(block_transaction_ids.txids()), batch)?;
+        let txids = block_transaction_ids.txids();
+        self.add_block_merkle_root(&blockhash, &txids, batch);
+        self.add_txids_to_blocks_index(&blockhash, &Txids(txids), batch)?;
 
         // Store template merkle branches for validation
         let branches = MerkleBranches(share.template_merkle_branches.clone());
@@ -160,6 +165,44 @@ impl Store {
         branches.consensus_encode(&mut value)?;
         batch.put_cf::<&[u8], Vec<u8>>(&column_family, &key, value);
         Ok(())
+    }
+
+    /// Store the merkle root over a share block's transaction ids, keyed by
+    /// the consensus-serialized blockhash. Pruning deletes the transaction
+    /// ids but keeps the root.
+    fn add_block_merkle_root(
+        &self,
+        blockhash: &BlockHash,
+        txids: &[Txid],
+        batch: &mut rocksdb::WriteBatch,
+    ) {
+        if let Some(merkle_root) = merkle_root_of_txids(txids.iter().copied()) {
+            let column_family = self.db.cf_handle(&ColumnFamily::BlockMerkleRoot).unwrap();
+            let key = consensus::serialize(blockhash);
+            batch.put_cf::<&[u8], Vec<u8>>(
+                &column_family,
+                &key,
+                consensus::serialize(&merkle_root),
+            );
+        }
+    }
+
+    /// Retrieve the merkle root over a stored share block's transaction ids.
+    /// It is kept after the block's body is pruned.
+    ///
+    /// Returns `None` when the block's body was never stored, which is the
+    /// case for a header held without its body.
+    pub fn get_block_merkle_root(
+        &self,
+        blockhash: &BlockHash,
+    ) -> Result<Option<TxMerkleNode>, StoreError> {
+        let column_family = self.db.cf_handle(&ColumnFamily::BlockMerkleRoot).unwrap();
+        let key = consensus::serialize(blockhash);
+        match self.db.get_cf::<&[u8]>(&column_family, &key) {
+            Ok(Some(data)) => Ok(Some(encode::deserialize::<TxMerkleNode>(&data)?)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(StoreError::Database(error.to_string())),
+        }
     }
 
     /// Store the bitcoin coinbase a share block carries, keyed by the

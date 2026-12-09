@@ -283,6 +283,10 @@ impl Store {
             ColumnFamilyDescriptor::new(ColumnFamily::BlockMetadata, Self::cf_options_with_bloom());
         let block_txids_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::BlockTxids, RocksDbOptions::default());
+        let block_merkle_root_cf = ColumnFamilyDescriptor::new(
+            ColumnFamily::BlockMerkleRoot,
+            Self::cf_options_with_bloom(),
+        );
         let inputs_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::Inputs, Self::cf_options_with_bloom());
         let outputs_cf =
@@ -356,6 +360,7 @@ impl Store {
         let column_families = vec![
             block_metadata_cf_descriptor,
             block_txids_cf,
+            block_merkle_root_cf,
             txids_blocks_cf,
             uncles_cf,
             inputs_cf,

@@ -109,6 +109,15 @@ impl StoreHandle {
         self.store.get_share(blockhash)
     }
 
+    /// The merkle root over a share's sharechain txids, kept after its body
+    /// is pruned. `None` when the share's body was never stored.
+    pub fn get_block_merkle_root(
+        &self,
+        blockhash: &BlockHash,
+    ) -> Result<Option<TxMerkleNode>, StoreError> {
+        self.store.get_block_merkle_root(blockhash)
+    }
+
     /// Get the share at the current chain tip.
     pub fn get_share_at_tip(&self) -> Option<ShareBlock> {
         self.store.get_share_at_tip()
@@ -427,6 +436,7 @@ mockall::mock! {
         // Direct reads
         pub fn share_block_exists(&self, blockhash: &BlockHash) -> bool;
         pub fn get_share(&self, blockhash: &BlockHash) -> Option<ShareBlock>;
+        pub fn get_block_merkle_root(&self, blockhash: &BlockHash) -> Result<Option<TxMerkleNode>, StoreError>;
         pub fn get_share_at_tip(&self) -> Option<ShareBlock>;
         pub fn get_share_headers(&self, blockhashes: &[BlockHash]) -> Result<Vec<(BlockHash, ShareHeader)>, StoreError>;
         pub fn get_share_header(&self, blockhash: &BlockHash) -> Result<Option<ShareHeader>, StoreError>;

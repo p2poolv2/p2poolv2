@@ -649,6 +649,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prune_keeps_block_merkle_root() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 8).await;
+        let pruned_hash = blocks[3].block_hash();
+        let store = chain_store_handle.store_handle().store();
+        assert!(blocks[3].transactions.len() > 1);
+
+        chain_store_handle.prune_block_bodies(1, 6).await.unwrap();
+
+        assert!(
+            store
+                .get_block_transaction_ids(&pruned_hash)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            store.get_block_merkle_root(&pruned_hash).unwrap(),
+            blocks[3].merkle_root()
+        );
+    }
+
+    #[tokio::test]
     async fn test_prune_deletes_transaction_only_a_pruned_block_holds() {
         let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
         let blocks = build_confirmed_test_chain(&chain_store_handle, 8).await;
