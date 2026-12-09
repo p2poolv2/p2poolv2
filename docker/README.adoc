@@ -1,15 +1,25 @@
 All docker commands are run from the `docker` directory.
 
-== Copy the sample docker env file
+== Copy the sample docker env and config files
+
+From the repository root, run `just setup-dev` to create `docker/.env` (from
+`docker/.env.sample`) and `config-dev.toml` (from `config.sample.toml`):
 
 [,shell]
 ----
 just setup-dev
-# Edit the .env to your preferences
-$EDITOR .env
+# Edit docker/.env and config-dev.toml to your preferences
+$EDITOR docker/.env
 ----
 
 Edit the .env file for your choice of p2poolv2 ports etc.
+
+NOTE: `docker compose` mounts `../${P2POOL_CONFIG:-config.toml}` into the
+`p2poolv2` container. If you start the stack directly with `docker compose`
+instead of `just compose`, either set `P2POOL_CONFIG=config-dev.toml` in your
+environment (or `docker/.env`) or copy `config.sample.toml` to `config.toml`
+first -- otherwise Docker will create an empty `config.toml/` directory and
+`p2poolv2` will fail to start.
 
 == Choosing a network
 
@@ -92,10 +102,20 @@ the one you expect.
 
 == Start your local p2pool node
 
+From the repository root (uses `config-dev.toml` if present, and also starts
+the `developer` profile with `mujina_minerd`):
+
+[,shell]
+----
+just compose
+----
+
+Or run `docker compose` directly from the `docker` directory:
+
 [,shell]
 ----
 cd docker
-docker compose up -d
+P2POOL_CONFIG=config-dev.toml docker compose up -d
 ----
 
 == Shutdown your local p2pool node

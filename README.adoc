@@ -34,7 +34,7 @@ To run your local p2pool node you need to run a bitcoin node and then
 a p2poolv2 node configured to talk to your bitcoind node to fetch
 blocktemplates and submit blocks.
 
-For signet we provide a `docker/bitcoin-signet.conf` that you can use
+For signet we provide a `docker/bitcoind/signet/bitcoin-signet.conf` that you can use
 as your bitcoin.conf. We also provide a docker compose service that
 will start signet bitcoind with enough blocks to start mining. If you
 just want to run a signet network run bitcoin as
@@ -251,13 +251,22 @@ MSRV 1.89 with 2024 edition is required to build p2poolv2.
 
 . Install rust from link:https://rustup.rs/[rustup]
 . Install link:https://github.com/casey/just?tab=readme-ov-file#installation[just]
+. Install native build dependencies (for RocksDB, OpenSSL, and ZeroMQ). On Ubuntu/Debian:
++
+[,shell]
+----
+sudo apt-get install build-essential clang libclang-dev cmake pkg-config \
+  libssl-dev libzmq3-dev librocksdb-dev zlib1g-dev libsnappy-dev libzstd-dev libbz2-dev liblz4-dev
+----
++
+Alternatively, if you use Nix, `nix develop` provides the Rust toolchain and all build and test dependencies via link:flake.nix[`flake.nix`].
 . Build P2Poolv2
 .. Get latest source `git clone git@github.com:p2poolv2/p2poolv2.git`
 .. Build `just build-release`
 
 ==== Tests
 
-To run CI tests locally run `just test`. To run tests, lint, and format checks use `just preflight`.
+Install link:https://nexte.st/[cargo-nextest] (`cargo install cargo-nextest --locked`). To run CI tests locally run `just test`. To run tests, lint, and format checks use `just preflight`.
 
 === Docker Support
 
