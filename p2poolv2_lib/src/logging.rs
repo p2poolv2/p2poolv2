@@ -80,7 +80,10 @@ pub fn setup_logging(
             filename
         );
 
-        let file_appender = RollingFileAppender::new(Rotation::DAILY, directory, filename);
+        let file_appender = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(filename)
+            .build(directory)?;
         let (non_blocking_appender, file_guard) = non_blocking(file_appender);
         guards.push(file_guard);
         Some(
@@ -105,6 +108,7 @@ pub fn setup_logging(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_appender::rolling::InitError;
 
     fn config_with(console: Option<bool>, file: Option<&str>) -> LoggingConfig {
         LoggingConfig {
@@ -188,5 +192,23 @@ mod tests {
             "Console should be enabled by default even with file"
         );
         assert!(!is_fallback, "Should not be a fallback when using default");
+    }
+
+    /// A log file that cannot be opened is reported as an error instead of a
+    /// panic. A NUL byte makes the open fail for every user; a read only
+    /// directory would not fail when the tests run as root.
+    #[test]
+    fn test_setup_logging_returns_error_when_log_file_cannot_be_opened() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let file_path = format!("{}/p2\0pool.log", log_dir.path().display());
+        let config = config_with(Some(false), Some(&file_path));
+
+        let error = setup_logging(&config).expect_err("an invalid log file name must be rejected");
+        assert!(error.downcast_ref::<InitError>().is_some());
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the initialization error must contain an I/O error");
+        assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
