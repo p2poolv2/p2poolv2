@@ -103,9 +103,10 @@ inferred from data being absent.
 ## Header Sync
 
 Headers are always synced from genesis. The full header chain is kept
-permanently, together with each header's template merkle branch. That
-comes to about 1.0 KB per share, or about 3.1 GB per year on mainnet
-(see "Appendix: Growth of Data Kept Forever").
+permanently, together with each header's template merkle branch and
+each stored share's merkle root. That comes to about 1.0 KB per share,
+or about 3.3 GB per year on mainnet (see "Appendix: Growth of Data Kept
+Forever").
 
 This provides:
 
@@ -313,6 +314,7 @@ Relevant code:
 |---|---|---|
 | `Header`, `BlockMetadata` (incl. `chain_work`), `BlockIndex`, `h:` height lists, confirmed `BlockHeight` entries | kept forever | Header sync starts from genesis; the hashrate metric reads `chain_work` |
 | `TemplateMerkleBranches` | kept forever | `getheaders` sends each header with its branch (`receivers/getheaders.rs`) |
+| `BlockMerkleRoot` | kept forever | The merkle root over a share's txids cannot be rebuilt once `BlockTxids` is deleted |
 | `FoundBlocks` | kept forever | Never pruned (`metrics.md`) |
 | `Uncles` | kept | Small, and derived from headers |
 | `BlockTxids`, `BitcoinTxids`, `BitcoinCoinbase` | deleted below the prune target | Body data. Nothing writes `BitcoinTxids` yet; its key is deleted anyway so a future writer cannot leak data |
@@ -710,7 +712,8 @@ candidate index entries are pruned.
 | `BlockIndex` | ~68 B | 0.21 GB |
 | `BlockHeight` (height list + confirmed entry) | ~75 B | 0.24 GB |
 | `TemplateMerkleBranches`, 12-13 levels on mainnet (0 for an empty template, 16 max) | 417-449 B | 1.3-1.4 GB |
-| **Total on mainnet** | **~1.0 KB** | **~3.1 GB (15 GB after 5 years)** |
+| `BlockMerkleRoot` | 64 B | 0.2 GB |
+| **Total on mainnet** | **~1.0 KB** | **~3.3 GB (16 GB after 5 years)** |
 
 The bitcoin coinbase is body data and is pruned. It is about `235 + 31
 * miners` bytes, or 43 bytes per payout for P2TR:

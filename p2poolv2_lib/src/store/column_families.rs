@@ -7,6 +7,7 @@
 pub enum ColumnFamily {
     BlockMetadata,
     BlockTxids,
+    BlockMerkleRoot,
     TxidsBlocks,
     Uncles,
     BitcoinTxids,
@@ -32,6 +33,7 @@ impl ColumnFamily {
         match self {
             ColumnFamily::BlockMetadata => "block_metadata",
             ColumnFamily::BlockTxids => "block_txids",
+            ColumnFamily::BlockMerkleRoot => "block_merkle_root",
             ColumnFamily::TxidsBlocks => "txids_blocks",
             ColumnFamily::Uncles => "uncles",
             ColumnFamily::BitcoinTxids => "bitcoin_txids",

@@ -279,6 +279,16 @@ impl ChainStoreHandle {
         self.store_handle.get_share(share_hash)
     }
 
+    /// The merkle root over a share's transactions, coinbase first, kept
+    /// after the share's body is pruned. `None` when the body was never
+    /// stored, as for a share confirmed from its header alone.
+    pub fn get_block_merkle_root(
+        &self,
+        share_hash: &BlockHash,
+    ) -> Result<Option<TxMerkleNode>, StoreError> {
+        self.store_handle.get_block_merkle_root(share_hash)
+    }
+
     /// Get shares at a specific height.
     pub fn get_shares_at_height(
         &self,
@@ -1182,6 +1192,7 @@ mockall::mock! {
         pub fn share_block_exists(&self, blockhash: &BlockHash) -> bool;
         pub fn first_existing_share_header(&self, blockhashes: &[BlockHash]) -> Option<BlockHash>;
         pub fn get_share(&self, share_hash: &BlockHash) -> Option<ShareBlock>;
+        pub fn get_block_merkle_root(&self, share_hash: &BlockHash) -> Result<Option<TxMerkleNode>, StoreError>;
         pub fn get_shares_at_height(&self, height: u32) -> Result<HashMap<BlockHash, ShareBlock>, StoreError>;
         pub fn get_share_headers(&self, share_hashes: &[BlockHash]) -> Result<Vec<(BlockHash, ShareHeader)>, StoreError>;
         pub fn get_share_header(&self, share_hash: &BlockHash) -> Result<ShareHeader, StoreError>;

@@ -136,6 +136,20 @@ header-only. Body data: deleted by the pruner below the prune target.
 
 ---
 
+### 4b. `BlockMerkleRoot` - Block Merkle Root
+
+The merkle root over a share block's txids, in block order, coinbase first.
+
+| Key                    | Value                         | Notes |
+|------------------------|-------------------------------|-------|
+| `blockhash` (32 bytes) | `TxMerkleNode` (32 bytes)     | Written with a full block only; a header held without its body has none |
+
+Kept forever: the pruner deletes `BlockTxids` but not the root computed
+from it. The header does not commit to the root, so the proof of work
+does not cover it.
+
+---
+
 ### 5. `BitcoinTxids` - Block→Bitcoin Transaction IDs
 
 Maps share blocks to their Bitcoin transaction IDs (separate from sharechain txs).
@@ -273,8 +287,9 @@ deleted unless a kept block still includes the txid.
 `BlockTxids`, `BitcoinTxids`, `BitcoinCoinbase` and candidate `BlockHeight`
 entries are deleted below the prune target. `ScriptHistory` is not pruned:
 its compaction filter drops rows at spendable depth (section 9d). Headers, metadata, the block
-index, `h:` and confirmed height entries, `TemplateMerkleBranches`, `Uncles`
-and `FoundBlocks` are kept forever. See `pruning.md`.
+index, `h:` and confirmed height entries, `TemplateMerkleBranches`,
+`BlockMerkleRoot`, `Uncles` and `FoundBlocks` are kept forever. See
+`pruning.md`.
 
 ---
 
@@ -383,12 +398,13 @@ see `pruning.md`.
 1. Store transactions in `Inputs`, `Outputs` and `Tx`, and append the block to
    each transaction's `TxidsBlocks` list
 2. Store `blockhash → (txid, wtxid)` pairs in `BlockTxids`
-3. Store the bitcoin coinbase in `BitcoinCoinbase`
-4. Update `BlockIndex` (parent→child relationship)
-5. Update `BlockHeight` (height→blockhash mapping)
-6. Store `BlockMetadata` (height + chain_work)
-7. Store `ShareHeader` in `Header`
-8. Handle reorg if new chain has more work
+3. Store the merkle root over the txids in `BlockMerkleRoot`
+4. Store the bitcoin coinbase in `BitcoinCoinbase`
+5. Update `BlockIndex` (parent→child relationship)
+6. Update `BlockHeight` (height→blockhash mapping)
+7. Store `BlockMetadata` (height + chain_work)
+8. Store `ShareHeader` in `Header`
+9. Handle reorg if new chain has more work
 
 ### Reorg Logic
 
