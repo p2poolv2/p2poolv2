@@ -34,9 +34,11 @@ To run your local p2pool node you need to run a bitcoin node and then
 a p2poolv2 node configured to talk to your bitcoind node to fetch
 blocktemplates and submit blocks.
 
-For signet we provide a `docker/bitcoind/signet/bitcoin-signet.conf` that you can use
-as your bitcoin.conf. We also provide a docker compose service that
-will start signet bitcoind with enough blocks to start mining. If you
+For signet we provide a docker compose service that will start
+signet bitcoind with enough blocks to start mining. It uses
+`docker/bitcoind/signet/bitcoin-signet.conf`, which is only meant for
+the container: it binds RPC on all interfaces with publicly known
+credentials. Do not copy it to your host as your bitcoin.conf. If you
 just want to run a signet network run bitcoin as
 
 [,shell]
