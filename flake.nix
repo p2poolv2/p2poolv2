@@ -150,10 +150,10 @@
         };
 
         apps = {
-          # Run the p2poolv2 node
           default = {
             type = "app";
             program = "${p2poolv2_node}/bin/p2poolv2";
+            meta.description = "Run the p2poolv2 node";
           };
         };
 
