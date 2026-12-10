@@ -4,8 +4,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "daily"
       time: "06:08"
     open-pull-requests-limit: 5
     # Wait before proposing a release: most churn (follow-up patches, yanks,
