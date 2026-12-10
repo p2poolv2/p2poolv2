@@ -758,6 +758,7 @@ impl Config {
             .build()?
             .try_deserialize()?;
         config.validate_api_port()?;
+        config.validate_max_requests_per_second()?;
         Ok(config)
     }
 
@@ -768,6 +769,15 @@ impl Config {
         if self.api.port == 0 {
             return Err(config::ConfigError::Message(
                 "api.port must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_max_requests_per_second(&self) -> Result<(), config::ConfigError> {
+        if self.network.max_requests_per_second == 0 {
+            return Err(config::ConfigError::Message(
+                "network.max_requests_per_second must be non-zero".to_string(),
             ));
         }
         Ok(())
@@ -1236,6 +1246,17 @@ mod tests {
         with_var("P2POOL_API__PORT", Some("0"), || {
             let error = Config::load("../config.sample.toml").unwrap_err();
             assert_eq!(error.to_string(), "api.port must be non-zero");
+        });
+    }
+
+    #[test]
+    fn load_rejects_zero_max_requests_per_second() {
+        with_var("P2POOL_NETWORK__MAX_REQUESTS_PER_SECOND", Some("0"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "network.max_requests_per_second must be non-zero"
+            );
         });
     }
 
