@@ -26,6 +26,7 @@ use crate::stratum::tls::{
 };
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
 use crate::stratum::work::tracker::JobTracker;
+use crate::utils::tcp_listener::TcpListenerSet;
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient};
 use std::error;
@@ -301,7 +302,7 @@ impl StratumServer {
         }
 
         let bind_address = format!("{}:{}", self.hostname, self.port);
-        let listener = match TcpListener::bind(&bind_address).await {
+        let mut listener = match bind_plain_listener(&self.hostname, self.port).await {
             Ok(listener) => listener,
             Err(e) => {
                 error!("Failed to bind to {}: {}", bind_address, e);
@@ -418,6 +419,11 @@ impl StratumServer {
         }
         Ok(())
     }
+}
+
+/// Bind plain Stratum on every address resolved from the configured hostname.
+async fn bind_plain_listener(hostname: &str, port: u16) -> io::Result<TcpListenerSet> {
+    TcpListenerSet::bind(hostname, port, "Stratum server").await
 }
 
 /// Returns a default max connections value based on the OS soft file descriptor limit.
@@ -937,7 +943,7 @@ mod stratum_server_tests {
     use bitcoindrpc::test_utils::setup_mock_bitcoin_rpc;
     use p2poolv2_config::DEFAULT_VERSION_MASK;
     use rcgen::generate_simple_self_signed;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, BufWriter, duplex};
     use tokio::sync::mpsc;
@@ -1019,6 +1025,32 @@ mod stratum_server_tests {
 
         // Wait for the task to complete
         let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_plain_listener_accepts_dual_stack_hostname() {
+        let mut listeners = bind_plain_listener("localhost", 0).await.unwrap();
+        let port = listeners.port();
+
+        let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv6_server, ipv6_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv6_server.local_addr().unwrap().ip(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(ipv6_client_address, ipv6_client.local_addr().unwrap());
+
+        let ipv4_client = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv4_server, ipv4_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv4_server.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(ipv4_client_address, ipv4_client.local_addr().unwrap());
     }
 
     #[tokio::test]
