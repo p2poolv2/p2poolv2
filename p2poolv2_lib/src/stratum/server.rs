@@ -36,7 +36,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, split};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -310,7 +310,7 @@ impl StratumServer {
             }
         };
 
-        let tls_listener = match &self.tls {
+        let mut tls_listener = match &self.tls {
             Some(tls_settings) => Some(start_tls_listener(tls_settings, &self.hostname).await?),
             None => None,
         };
@@ -377,7 +377,7 @@ impl StratumServer {
                         }
                     }
                 }
-                tls_connection = accept_tls_connection(&tls_listener) => {
+                tls_connection = accept_tls_connection(&mut tls_listener) => {
                     match tls_connection {
                         Ok((stream, client_address, tls_acceptor)) => {
                             match connection_semaphore.clone().try_acquire_owned() {
@@ -471,7 +471,7 @@ struct TlsReadyConnection {
 async fn start_tls_listener(
     tls_settings: &StratumTlsConfig,
     hostname: &str,
-) -> Result<(TcpListener, TlsAcceptor), Box<dyn error::Error + Send>> {
+) -> Result<(TcpListenerSet, TlsAcceptor), Box<dyn error::Error + Send>> {
     let current_key = spawn_certificate_reloader(
         tls_settings.cert_path.clone(),
         tls_settings.key_path.clone(),
@@ -486,7 +486,7 @@ async fn start_tls_listener(
             )))
         })?;
     let tls_bind_address = format!("{}:{}", hostname, tls_settings.port);
-    let listener = match TcpListener::bind(&tls_bind_address).await {
+    let listener = match bind_tls_listener(hostname, tls_settings.port).await {
         Ok(listener) => listener,
         Err(error) => {
             error!("Failed to bind the TLS listener: {error}");
@@ -495,6 +495,11 @@ async fn start_tls_listener(
     };
     info!("Stratum TLS listener bound to {}", tls_bind_address);
     Ok((listener, tls_acceptor))
+}
+
+/// Bind TLS Stratum on every address resolved from the configured hostname.
+async fn bind_tls_listener(hostname: &str, port: u16) -> io::Result<TcpListenerSet> {
+    TcpListenerSet::bind(hostname, port, "Stratum TLS listener").await
 }
 
 /// Run the TLS handshake for one connection in its own task.
@@ -542,7 +547,7 @@ fn spawn_tls_handshake(
 
 /// Wait for the next TLS connection, or forever when no TLS listener is bound.
 async fn accept_tls_connection(
-    listener: &Option<(TcpListener, TlsAcceptor)>,
+    listener: &mut Option<(TcpListenerSet, TlsAcceptor)>,
 ) -> io::Result<(TcpStream, SocketAddr, TlsAcceptor)> {
     match listener {
         Some((tcp_listener, tls_acceptor)) => {
@@ -1030,6 +1035,32 @@ mod stratum_server_tests {
     #[tokio::test]
     async fn test_plain_listener_accepts_dual_stack_hostname() {
         let mut listeners = bind_plain_listener("localhost", 0).await.unwrap();
+        let port = listeners.port();
+
+        let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv6_server, ipv6_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv6_server.local_addr().unwrap().ip(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(ipv6_client_address, ipv6_client.local_addr().unwrap());
+
+        let ipv4_client = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv4_server, ipv4_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv4_server.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(ipv4_client_address, ipv4_client.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_tls_listener_accepts_dual_stack_hostname() {
+        let mut listeners = bind_tls_listener("localhost", 0).await.unwrap();
         let port = listeners.port();
 
         let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
