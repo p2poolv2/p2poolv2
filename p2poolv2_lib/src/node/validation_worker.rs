@@ -6,8 +6,9 @@
 //!
 //! Receives `ValidationEvent` values containing blockhash to validate. It reads the
 //! corresponding share block from the chain store, validates them using
-//! `shares::validation::validate_share_block`, and on success emits
-//! `OrganiseEvent::Block` and `SwarmSend::BroadcastBlock` events. Runs in a dedicated
+//! `shares::validation::validate_share_block`, and emits `OrganiseEvent` verdicts
+//! for valid, invalid, and recoverable outcomes. Valid blocks are also relayed
+//! with `SwarmSend::BroadcastBlock`. Runs in a dedicated
 //! tokio task, decoupled from the P2P message handler hot path.
 
 use crate::node::SwarmSend;
@@ -32,6 +33,7 @@ use bitcoin::BlockHash;
 use libp2p::request_response::ResponseChannel;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, error, info, warn};
 
@@ -79,9 +81,9 @@ impl std::error::Error for ValidationWorkerError {}
 /// Worker that validates share blocks in capped concurrent tasks.
 ///
 /// Receives `ValidationEvent` values containing block hashes, reads
-/// the share block from the chain store, validates it, and on success
-/// emits `OrganiseEvent::Block` for confirmed promotion and
-/// `SwarmSend::BroadcastBlock` for block relay to peers.
+/// the share block from the chain store, validates it, and emits the resulting
+/// `OrganiseEvent` verdict. Valid blocks are relayed to peers with
+/// `SwarmSend::BroadcastBlock`; recoverable blocks are registered for retry.
 ///
 /// After successful validation, the organise worker handles PPLNS
 /// updates and dependent scheduling.
@@ -213,6 +215,7 @@ async fn validate_and_emit(
         }
     };
 
+    let validation_started_at = Instant::now();
     let validation_result = if in_pplns_zone {
         share_validator.validate_share_block(&share_block, &chain_store_handle)
     } else {
@@ -239,10 +242,20 @@ async fn validate_and_emit(
             FailureKind::Recoverable => {
                 // A dependency (a deeper ancestor's header, an uncle's height)
                 // has not arrived yet, so the block may still be valid and must
-                // not be marked Invalid. It stays HeaderValid until a peer
-                // sends it again, which handle_share_block re-queues for
-                // validation; this node does not solicit that re-delivery.
+                // not be marked Invalid. Register it with the organise worker
+                // so a later header or block arrival can trigger a retry.
                 warn!("Share block {block_hash} cannot be validated yet: {validation_error}");
+                if let Err(send_error) = organise_tx
+                    .send(OrganiseEvent::RecoverableBlock {
+                        blockhash: block_hash,
+                        validation_started_at,
+                    })
+                    .await
+                {
+                    error!(
+                        "Failed to register recoverable block {block_hash} for retry: {send_error}"
+                    );
+                }
             }
             FailureKind::StoreAccess => {
                 error!("Store error validating share block {block_hash}: {validation_error}");
@@ -656,8 +669,8 @@ mod tests {
     }
 
     /// A Recoverable failure means a dependency has not arrived yet. The block
-    /// is re-delivered once it lands, so the verdict stays open: nothing is
-    /// reported to the organise worker and nothing is broadcast.
+    /// stays undecided, but the organise worker records it for retry when new
+    /// headers or another block arrive.
     #[tokio::test]
     async fn test_recoverable_failure_leaves_block_for_retry() {
         let share_block = TestShareBlockBuilder::new().build();
@@ -685,8 +698,14 @@ mod tests {
         .await;
 
         assert!(
-            organise_rx.recv().await.is_none(),
-            "No OrganiseEvent expected while a dependency is still missing"
+            matches!(
+                organise_rx.recv().await,
+                Some(OrganiseEvent::RecoverableBlock {
+                    blockhash: reported,
+                    ..
+                }) if reported == block_hash
+            ),
+            "The recoverable block must be registered for a later retry"
         );
         assert!(swarm_rx.recv().await.is_none(), "No SwarmSend expected");
     }

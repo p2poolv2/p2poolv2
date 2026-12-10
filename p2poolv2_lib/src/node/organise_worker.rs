@@ -33,9 +33,10 @@ use crate::store::dag_store::ShareInfo;
 use crate::store::writer::StoreError;
 use crate::stratum::work::notify::{NotifyCmd, NotifySender};
 use bitcoin::BlockHash;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
@@ -93,13 +94,22 @@ pub enum OrganiseEvent {
     /// The validation worker detects these failures but does not mutate chain
     /// state, so it reports the verdict here.
     InvalidBlock(BlockHash),
+    /// A block could not yet be validated because a dependency is missing.
+    /// The timestamp lets the organise worker detect a dependency update that
+    /// raced with the validation attempt and retry immediately.
+    RecoverableBlock {
+        blockhash: BlockHash,
+        validation_started_at: Instant,
+    },
 }
 
-/// Signal from header sync that the candidate chain changed.
+/// Signal from header sync that new header information may resolve a
+/// recoverable validation dependency, or that the candidate chain changed.
 ///
 /// A header-only reorg can move the candidate chain onto a branch whose blocks
-/// are already BlockValid. No block event follows for those blocks, so the
-/// organise worker must catch the confirmed chain up when told.
+/// are already BlockValid. A newly stored uncle header can also resolve a
+/// recoverable validation failure without changing the candidate chain.
+/// The organise worker handles both cases when told.
 ///
 /// A `Notify` rather than an event on the organise channel: `notify_one`
 /// never blocks the response worker that calls it, and a signal sent while
@@ -123,7 +133,7 @@ pub fn create_candidate_changed_signal() -> CandidateChangedSignal {
 enum OrganiseWakeup {
     /// An event from the organise channel.
     Event(OrganiseEvent),
-    /// Header sync changed the candidate chain.
+    /// Header sync stored header information that may resolve a dependency.
     CandidateChanged,
 }
 
@@ -182,9 +192,16 @@ pub struct OrganiseWorker {
     pplns_window: Arc<RwLock<PplnsWindow>>,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
     metrics: MetricsHandle,
-    /// Set by header sync when the candidate chain changes; see
+    /// Set by header sync after storing header information; see
     /// `CandidateChangedSignal`.
     candidate_changed: CandidateChangedSignal,
+    /// Blocks whose validation needs another attempt after a dependency
+    /// arrives. Successfully queued retries are removed and re-added only if
+    /// validation is still recoverable.
+    recoverable_blocks: HashSet<BlockHash>,
+    /// Latest time header or block data changed; used to detect a dependency
+    /// update that landed while a validation attempt was in flight.
+    last_dependency_update: Instant,
     /// The mining base miners were last sent new work for; see
     /// `notify_if_mining_base_moved`.
     last_notified_mining_base: Option<BlockHash>,
@@ -264,6 +281,8 @@ impl OrganiseWorker {
             share_validator,
             metrics,
             candidate_changed,
+            recoverable_blocks: HashSet::new(),
+            last_dependency_update: Instant::now(),
             last_notified_mining_base: None,
             pending_blocks: BTreeMap::new(),
         }
@@ -303,14 +322,47 @@ impl OrganiseWorker {
                     share_block,
                     content_validated,
                 }) => {
+                    self.recoverable_blocks.remove(&share_block.block_hash());
                     self.handle_organise_block_event(share_block, content_validated)
                         .await?;
+                    self.last_dependency_update = Instant::now();
+                    self.retry_recoverable_blocks();
                 }
                 OrganiseWakeup::Event(OrganiseEvent::InvalidBlock(blockhash)) => {
+                    self.recoverable_blocks.remove(&blockhash);
                     self.handle_invalid_block_event(blockhash).await?;
+                    self.last_dependency_update = Instant::now();
+                    self.retry_recoverable_blocks();
+                }
+                OrganiseWakeup::Event(OrganiseEvent::RecoverableBlock {
+                    blockhash,
+                    validation_started_at,
+                }) => {
+                    if !self
+                        .chain_store_handle
+                        .has_status(&blockhash, Status::BlockValid)
+                        && !self
+                            .chain_store_handle
+                            .has_status(&blockhash, Status::Invalid)
+                    {
+                        if self.recoverable_blocks.len() < PENDING_BLOCKS_CAPACITY
+                            || self.recoverable_blocks.contains(&blockhash)
+                        {
+                            self.recoverable_blocks.insert(blockhash);
+                            if validation_started_at < self.last_dependency_update {
+                                self.retry_recoverable_blocks();
+                            }
+                        } else {
+                            warn!(
+                                "Recoverable-block retry set full ({PENDING_BLOCKS_CAPACITY}), dropping retry registration for {blockhash}"
+                            );
+                        }
+                    }
                 }
                 OrganiseWakeup::CandidateChanged => {
                     self.advance_confirmed_and_drain().await?;
+                    self.last_dependency_update = Instant::now();
+                    self.retry_recoverable_blocks();
                 }
             }
             self.notify_if_mining_base_moved().await;
@@ -319,12 +371,48 @@ impl OrganiseWorker {
         Ok(())
     }
 
-    /// Wait for the next thing to handle: a candidate changed signal or an
+    /// Re-queue blocks whose last validation attempt lacked a dependency.
+    ///
+    /// A successful queue send transfers retry ownership to the validation
+    /// worker; a later RecoverableBlock event puts the hash back in this set.
+    /// A full channel keeps the hash here for the next dependency update.
+    fn retry_recoverable_blocks(&mut self) {
+        let pending = std::mem::take(&mut self.recoverable_blocks);
+        for blockhash in pending {
+            if self
+                .chain_store_handle
+                .has_status(&blockhash, Status::BlockValid)
+                || self
+                    .chain_store_handle
+                    .has_status(&blockhash, Status::Invalid)
+            {
+                continue;
+            }
+            match self
+                .validation_tx
+                .try_send(ValidationEvent::ValidateBlockHash(blockhash))
+            {
+                Ok(()) => {
+                    debug!("Retrying recoverable share block {blockhash} after dependency update");
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.recoverable_blocks.insert(blockhash);
+                    debug!("Validation channel full; deferring retry of {blockhash}");
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.recoverable_blocks.insert(blockhash);
+                    error!("Validation channel closed; cannot retry recoverable block {blockhash}");
+                }
+            }
+        }
+    }
+
+    /// Wait for the next thing to handle: a header-update signal or an
     /// organise channel event. `None` once the channel closes.
     ///
-    /// A pending candidate changed signal is taken first, so confirmation
-    /// catches up before the events queued behind it. It holds one stored
-    /// permit at most, so it cannot starve the channel.
+    /// A pending header-update signal is taken first, so retries and
+    /// confirmation run before the events queued behind it. It holds one
+    /// stored permit at most, so it cannot starve the channel.
     async fn next_wakeup(&mut self) -> Option<OrganiseWakeup> {
         tokio::select! {
             biased;
@@ -1558,6 +1646,45 @@ mod tests {
         );
     }
 
+    /// The retry helper queues each recoverable hash once and removes it from
+    /// the pending set after the validation worker accepts the request.
+    #[tokio::test]
+    async fn test_retry_recoverable_blocks_queues_validation_once() {
+        let (_organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_has_status()
+            .times(2)
+            .returning(|_, _| false);
+
+        let (validation_tx, mut validation_rx) = create_validation_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let mut worker = OrganiseWorker::new(
+            organise_rx,
+            validation_tx,
+            mock_chain_handle,
+            create_monitoring_event_channel(),
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
+        );
+
+        let block_hash = TestShareBlockBuilder::new()
+            .nonce(0x1234)
+            .build()
+            .block_hash();
+        worker.recoverable_blocks.insert(block_hash);
+        worker.retry_recoverable_blocks();
+
+        assert!(worker.recoverable_blocks.is_empty());
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(reported)) if reported == block_hash
+        ));
+    }
+
     /// A prune-window block (below the PPLNS zone) must be marked BlockValid so
     /// the promotion gate -- which requires BlockValid down to the prune depth
     /// -- can confirm it. It was ASERT/PoW-validated by the validation worker,
@@ -2021,6 +2148,133 @@ mod tests {
         assert!(worker.run().await.is_ok());
         //* Confirmed caught up to the candidate tip, so miners get new work.
         assert!(matches!(notify_rx.try_recv(), Ok(NotifyCmd::NewNotify)));
+    }
+
+    /// A recoverable result from a validation that started before a dependency
+    /// update is retried immediately, covering the completion/update race.
+    #[tokio::test]
+    async fn test_recoverable_validation_racing_with_dependency_update_retries() {
+        let validation_started_at = Instant::now();
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_mining_base()
+            .returning(|| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_candidate_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(10)));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(12)));
+        mock_chain_handle
+            .expect_organise_block()
+            .times(1)
+            .returning(|| Ok(None));
+        mock_chain_handle
+            .expect_has_status()
+            .times(4)
+            .returning(|_, _| false);
+
+        let (validation_tx, mut validation_rx) = create_validation_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let mut worker = OrganiseWorker::new(
+            organise_rx,
+            validation_tx,
+            mock_chain_handle,
+            create_monitoring_event_channel(),
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
+        );
+        // Model a dependency update that lands after validation starts but
+        // before its Recoverable result reaches the organise worker.
+        worker.last_dependency_update = Instant::now();
+        let block_hash = TestShareBlockBuilder::new()
+            .nonce(0x9abc)
+            .build()
+            .block_hash();
+        organise_tx
+            .send(OrganiseEvent::RecoverableBlock {
+                blockhash: block_hash,
+                validation_started_at,
+            })
+            .await
+            .unwrap();
+        drop(organise_tx);
+
+        assert!(worker.run().await.is_ok());
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(reported)) if reported == block_hash
+        ));
+    }
+
+    /// A header update retries a block whose earlier validation lacked a
+    /// dependency, even when the header batch did not change the candidate tip.
+    #[tokio::test]
+    async fn test_header_update_retries_recoverable_block() {
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_mining_base()
+            .returning(|| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_candidate_at_height()
+            .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(10)));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(12)));
+        mock_chain_handle
+            .expect_organise_block()
+            .times(2)
+            .returning(|| Ok(None));
+        mock_chain_handle
+            .expect_has_status()
+            .times(2)
+            .returning(|_, _| false);
+
+        let (validation_tx, mut validation_rx) = create_validation_channel();
+        let candidate_changed_signal = create_candidate_changed_signal();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let mut worker = OrganiseWorker::new(
+            organise_rx,
+            validation_tx,
+            mock_chain_handle,
+            create_monitoring_event_channel(),
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+            candidate_changed_signal.clone(),
+        );
+
+        let block_hash = TestShareBlockBuilder::new()
+            .nonce(0x5678)
+            .build()
+            .block_hash();
+        worker.recoverable_blocks.insert(block_hash);
+        candidate_changed_signal.notify_one();
+        drop(organise_tx);
+
+        assert!(worker.run().await.is_ok());
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(reported)) if reported == block_hash
+        ));
     }
 
     /// Regression: the candidate changed signal is not lost behind queued

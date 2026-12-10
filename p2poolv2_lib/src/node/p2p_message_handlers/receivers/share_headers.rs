@@ -175,11 +175,11 @@ impl From<crate::shares::validation::ValidationError> for HeaderSyncError {
 ///     already organised, so the check sees them.
 ///   - Store validated headers via organise_header (persists metadata for later
 ///     validate_with_pool_difficulty in validate_share_block)
-///   - If any header changed the candidate chain, raise the candidate changed
-///     signal so the organise worker confirms a branch whose blocks are
-///     already BlockValid. Raised even when a later header in the batch fails,
-///     since the earlier ones stay organised. Raising it never blocks and is
-///     never lost (`CandidateChangedSignal`).
+///   - Raise the header-update signal after any header was organised. Besides
+///     confirming a changed candidate chain, this lets the organise worker
+///     retry blocks whose missing uncle/ancestor header has now arrived. The
+///     signal is also raised when a later header in the batch fails, since
+///     earlier headers remain organised.
 ///
 /// Then either request more headers or trigger block fetch.
 #[allow(clippy::too_many_arguments)] // handler entry point: each parameter is a distinct collaborator, a params struct would only move the list
@@ -244,13 +244,13 @@ pub async fn handle_share_headers<C: Send + Sync>(
         .add_header_template_merkle_branches(header_batch.blockhashes_with_branches())
         .await?;
     match organise_headers(peer_id, share_headers, &chain_store_handle, share_validator).await {
-        Ok(candidate_changed) => {
-            if candidate_changed {
+        Ok(headers_organised) => {
+            if headers_organised {
                 candidate_changed_signal.notify_one();
             }
         }
         Err(stopped) => {
-            if stopped.candidate_changed {
+            if stopped.headers_organised {
                 candidate_changed_signal.notify_one();
             }
             return Err(stopped.source);
@@ -273,25 +273,24 @@ pub async fn handle_share_headers<C: Send + Sync>(
 /// A header batch that stopped part way through organising.
 ///
 /// The headers before the failing one stay organised, so the error carries
-/// whether they changed the candidate chain.
+/// whether any header was organised and dependencies may have changed.
 struct OrganiseHeadersError {
-    candidate_changed: bool,
+    headers_organised: bool,
     source: Box<dyn Error + Send + Sync>,
 }
 
 /// Validate each header's uncles, then organise it into the candidate chain.
 ///
-/// Returns whether any header changed the candidate chain. A header with
-/// invalid uncles, or a failed `organise_header`, stops the batch; the error
-/// still reports whether the headers organised before it changed the
-/// candidate chain.
+/// Returns whether any header was organised. A header with invalid uncles, or
+/// a failed `organise_header`, stops the batch; the error still reports whether
+/// earlier headers were organised, even if they did not change the candidate.
 async fn organise_headers(
     peer_id: libp2p::PeerId,
     share_headers: &[ShareHeader],
     chain_store_handle: &ChainStoreHandle,
     share_validator: &(dyn ShareValidator + Send + Sync),
 ) -> Result<bool, OrganiseHeadersError> {
-    let mut candidate_changed = false;
+    let mut headers_organised = false;
     for header in share_headers {
         if let Err(error) = share_validator.validate_uncles(header, chain_store_handle) {
             error!(
@@ -299,22 +298,21 @@ async fn organise_headers(
                 header.block_hash()
             );
             return Err(OrganiseHeadersError {
-                candidate_changed,
+                headers_organised,
                 source: error.into(),
             });
         }
         match chain_store_handle.organise_header(header.clone()).await {
-            Ok(Some(_)) => candidate_changed = true,
-            Ok(None) => {}
+            Ok(Some(_)) | Ok(None) => headers_organised = true,
             Err(error) => {
                 return Err(OrganiseHeadersError {
-                    candidate_changed,
+                    headers_organised,
                     source: error.into(),
                 });
             }
         }
     }
-    Ok(candidate_changed)
+    Ok(headers_organised)
 }
 
 /// Validate the received header batch as a connected DAG.
@@ -853,9 +851,10 @@ mod tests {
         );
     }
 
-    /// A batch that leaves the candidate chain unchanged raises no signal.
+    /// A header batch can add an uncle dependency without changing the
+    /// candidate chain, and must still wake recoverable-block retries.
     #[tokio::test]
-    async fn test_header_batch_without_candidate_change_raises_no_signal() {
+    async fn test_header_batch_without_candidate_change_still_notifies_dependencies() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
@@ -901,7 +900,8 @@ mod tests {
                 candidate_changed_signal.notified()
             )
             .await
-            .is_err()
+            .is_ok(),
+            "a newly organised header can resolve a missing uncle dependency"
         );
     }
 

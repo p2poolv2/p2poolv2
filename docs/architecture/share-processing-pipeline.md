@@ -148,27 +148,28 @@ Routing headers through the worker would buy nothing. It would not change
 ordering, and it would not unblock anything in `pending_blocks` -- those blocks
 wait on a parent reaching `BlockValid`, which no arriving header supplies.
 
-Header sync does tell the worker when a batch changed the candidate chain, by
-raising the candidate changed signal once per batch (below). The headers
-themselves are already organised by then.
+Header sync tells the worker after a batch organises any header, by raising the
+header-update signal once per batch (below). Besides candidate-chain changes,
+this lets the worker retry blocks whose missing uncle or ancestor header has
+just arrived. The headers themselves are already organised by then.
 
 ### Retrying a block that failed without a verdict
 
-A `Recoverable` or `StoreAccess` validation failure leaves the block at
-`HeaderValid`, never `Invalid`. Only re-delivery revalidates it:
-`handle_share_block` re-sends `ValidationEvent::ValidateBlockHash` for any block
-already in the store that is not yet confirmed (`share_blocks.rs`), and that
-handler serves both peer broadcasts and `GetData` responses. Nothing else does:
-a candidate reorg never re-validates, and the block fetcher will not re-request
-the body since `share_block_exists` is true. The retry is therefore
-opportunistic -- it depends on a peer sending the block again, which this node
-does not solicit.
+A `Recoverable` validation failure leaves the block at `HeaderValid`, never
+`Invalid`. The validation worker reports the hash to the organise worker,
+which keeps a bounded set of blocks awaiting another attempt. A later header
+batch or another successfully validated block triggers `ValidateBlockHash`
+retries; a full validation queue leaves the hash pending for the next update.
+The validation-start timestamp also catches the race where a dependency update
+lands while validation is in flight: if that update is newer than the attempt,
+the block is retried immediately when its recoverable result arrives. Peer
+re-delivery remains an additional retry path.
 
 The BlockReceiver's ancestry gate (below) makes the common causes unreachable,
 but not all of them: `collect_recent_ancestors` walks `MAX_UNCLES_DEPTH` of
-ancestry, and an uncle's `expected_height` may be absent. Until a re-delivery
-arrives, such a block stalls, and in the PPLNS zone a stalled candidate stops
-confirmation at its height.
+ancestry, and an uncle's `expected_height` may be absent. When that missing
+header or body arrives, the dependency update now re-drives the affected
+candidate instead of leaving it stranded indefinitely.
 
 ### BlockReceiver ancestry gate
 
@@ -202,11 +203,12 @@ back (`PAYOUT_DEPTH`) while bodies are retained for two (`PRUNE_DEPTH`).
   `HeaderValid`, it stops `contiguous_candidates_with_block_data` at its height
   and confirmation stalls there, with nothing to re-fetch or re-queue it.
 
-### Candidate changed signal (`CandidateChangedSignal`)
-- **Purpose**: Confirm a candidate branch whose blocks are already `BlockValid`
+### Header update signal (`CandidateChangedSignal`)
+- **Purpose**: Confirm an already-validated candidate branch and retry blocks
+  waiting for newly available header dependencies.
 - **Raised by**: `handle_share_headers`, once per batch in which any
-  `organise_header` call changed the candidate chain, including a batch cut
-  short by a rejected header.
+  `organise_header` call succeeds, even if the candidate chain is unchanged;
+  this also applies when a later header in the batch is rejected.
 - **Not an organise channel event**: it is a shared `tokio::sync::Notify`.
   `notify_one` never blocks the ResponseWorker, and a signal raised while the
   worker is busy is kept as one stored permit, so it is never lost and repeated
@@ -215,12 +217,12 @@ back (`PAYOUT_DEPTH`) while bodies are retained for two (`PRUNE_DEPTH`).
   `organise_block`: duplicates of `BlockValid` blocks are skipped first.
 - **Behavior**: the worker waits on the signal and the channel together, taking
   a pending signal first (it holds one permit, so it cannot starve the
-  channel). It runs `organise_block`, then drains the blocks buffered at each
-  newly confirmed height (the same follow-up as a buffered block)
+  channel). It catches the confirmed chain up, then re-queues recoverable
+  blocks for validation against the updated header data.
 - **Why**: a header-only reorg can move the candidate chain back onto a fork
-  this node validated earlier. Its blocks are `BlockValid`, so no block event
-  follows for them (peer duplicates are dropped before validation), and the
-  confirmed chain would wait for the next unrelated block event.
+  this node validated earlier. Also, a newly stored uncle header can satisfy a
+  dependency of a `HeaderValid` block without changing the candidate chain.
+  Neither case necessarily produces a new block event on its own.
 
 ### OrganiseEvent::Block(ShareBlock)
 - **Purpose**: Promote candidates to confirmed
