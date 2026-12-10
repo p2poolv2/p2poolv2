@@ -125,4 +125,21 @@ mod timeout_test {
 
         assert!(matches!(result, Err(Error::TimeoutError)));
     }
+
+    #[test]
+    fn test_no_timeout_after_authorize_before_first_share_deadline() {
+        let mut test_time_provider = TestTimeProvider::new(SystemTime::now());
+        let connection_time = test_time_provider.now();
+
+        let mut session = Session::<DifficultyAdjuster>::new(1, 1, None, 0);
+        session.subscribed = true;
+        session.username = Some("miner".to_string());
+        session.connected_at = connection_time;
+        session.last_share_time = None;
+
+        test_time_provider.set_since_epoch(test_time_provider.seconds_since_epoch() + 899);
+        let result = check_session_timeouts(&session, &test_time_provider, TEST_CLIENT_ADDRESS);
+
+        assert!(result.is_ok());
+    }
 }
