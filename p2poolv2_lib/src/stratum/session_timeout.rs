@@ -19,8 +19,8 @@ pub const MONITOR_INTERVAL: u64 = 1;
 /// Checks for session timeouts based on initialization and inactivity periods
 ///
 /// This function evaluates the session's state to determine if it has exceeded
-/// the allowed time for completing the initialization (if not yet subscribed or
-/// authorized) or for remaining inactive after submitting a share.
+/// the allowed time for completing initialization and submitting a first share,
+/// or for remaining inactive after submitting a share.
 /// `client_address` is the remote stratum client, included in timeout logs.
 pub fn check_session_timeouts<T: TimeProvider>(
     session: &Session<DifficultyAdjuster>,
@@ -28,7 +28,10 @@ pub fn check_session_timeouts<T: TimeProvider>(
     client_address: SocketAddr,
 ) -> Result<(), Error> {
     let now = time_provider.now();
-    if !session.subscribed || session.username.is_none() {
+    let Some(last_share_received_at) = session
+        .last_share_time
+        .filter(|_| session.subscribed && session.username.is_some())
+    else {
         let time_since_connected = match now.duration_since(session.connected_at) {
             Ok(since_connect) => since_connect,
             Err(_) => {
@@ -40,24 +43,19 @@ pub fn check_session_timeouts<T: TimeProvider>(
             error!("First share timeout for {client_address}");
             return Err(Error::TimeoutError);
         }
-    } else {
-        let last_share_received_at = match session.last_share_time {
-            Some(val) => val,
-            None => {
-                return Ok(());
-            }
-        };
-        let time_since_last_share = match now.duration_since(last_share_received_at) {
-            Ok(since_last_share) => since_last_share,
-            Err(_) => {
-                error!("Error retrieving the duration since the last share sent");
-                return Err(Error::TimeoutError);
-            }
-        };
-        if time_since_last_share >= tokio::time::Duration::from_secs(INACTIVITY_TIMEOUT) {
-            error!("Inactivity timeout for {client_address}");
+        return Ok(());
+    };
+
+    let time_since_last_share = match now.duration_since(last_share_received_at) {
+        Ok(since_last_share) => since_last_share,
+        Err(_) => {
+            error!("Error retrieving the duration since the last share sent");
             return Err(Error::TimeoutError);
         }
+    };
+    if time_since_last_share >= tokio::time::Duration::from_secs(INACTIVITY_TIMEOUT) {
+        error!("Inactivity timeout for {client_address}");
+        return Err(Error::TimeoutError);
     }
 
     Ok(())
@@ -121,6 +119,23 @@ mod timeout_test {
         session.last_share_time = Some(connection_time);
 
         test_time_provider.set_since_epoch(test_time_provider.seconds_since_epoch() + 901); // One second more than inactivity timeout
+        let result = check_session_timeouts(&session, &test_time_provider, TEST_CLIENT_ADDRESS);
+
+        assert!(matches!(result, Err(Error::TimeoutError)));
+    }
+
+    #[test]
+    fn test_first_share_timeout_after_authorize_without_shares() {
+        let mut test_time_provider = TestTimeProvider::new(SystemTime::now());
+        let connection_time = test_time_provider.now();
+
+        let mut session = Session::<DifficultyAdjuster>::new(1, 1, None, 0);
+        session.subscribed = true;
+        session.username = Some("miner".to_string());
+        session.connected_at = connection_time;
+        session.last_share_time = None;
+
+        test_time_provider.set_since_epoch(test_time_provider.seconds_since_epoch() + 901);
         let result = check_session_timeouts(&session, &test_time_provider, TEST_CLIENT_ADDRESS);
 
         assert!(matches!(result, Err(Error::TimeoutError)));
