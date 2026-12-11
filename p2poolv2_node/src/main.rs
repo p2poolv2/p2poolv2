@@ -32,7 +32,7 @@ async fn main() -> ExitCode {
         Ok(guards) => guards,
         Err(err) => {
             // no logger yet
-            eprintln!("Failed to load config: {err}");
+            eprintln!("Failed to set up logging: {err}");
             return ExitCode::FAILURE;
         }
     };

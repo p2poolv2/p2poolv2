@@ -61,7 +61,7 @@ async fn main() -> ExitCode {
     let _guards = match setup_logging(&node_config.logging) {
         Ok(guards) => guards,
         Err(e) => {
-            error!("Failed to set up logging: {e}");
+            eprintln!("Failed to set up logging: {e}");
             return ExitCode::FAILURE;
         }
     };
