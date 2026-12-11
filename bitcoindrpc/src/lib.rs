@@ -4,12 +4,13 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::consensus::encode::serialize_hex;
-use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{ClientBuilder, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error};
@@ -85,6 +86,52 @@ pub struct BitcoinRpcConfig {
     pub url: String,
     pub username: String,
     pub password: String,
+}
+
+impl BitcoinRpcConfig {
+    /// Build a client with the node's selected RPC network policy.
+    pub fn client(&self, loopback_only: bool) -> Result<BitcoindRpcClient, BitcoindRpcError> {
+        if !loopback_only {
+            return BitcoindRpcClient::new(&self.url, &self.username, &self.password);
+        }
+        let endpoint = loopback_rpc_url(&self.url)?;
+        BitcoindRpcClient::build(
+            endpoint,
+            &self.username,
+            &self.password,
+            loopback_client_builder(ClientBuilder::new()),
+            true,
+        )
+    }
+}
+
+fn loopback_client_builder(builder: ClientBuilder) -> ClientBuilder {
+    builder.no_proxy().redirect(Policy::none())
+}
+
+/// Parse with the HTTP client's URL type and allow only HTTP(S) on a loopback IP.
+/// Do not include the input in errors: it can contain credentials.
+pub fn loopback_rpc_url(input: &str) -> Result<Url, BitcoindRpcError> {
+    Url::parse(input)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url
+                    .host_str()
+                    .and_then(|host| {
+                        host.trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .parse::<IpAddr>()
+                            .ok()
+                    })
+                    .is_some_and(|address| address.is_loopback())
+        })
+        .ok_or_else(|| {
+            BitcoindRpcError::Other(
+                "bitcoinrpc.url must use HTTP(S) and a loopback IP address in onion-only mode"
+                    .to_string(),
+            )
+        })
 }
 
 /// Custom Debug to redact passwords
@@ -192,6 +239,7 @@ pub struct GetNetworkInfo {
 pub struct BitcoindRpcClient {
     client: reqwest::Client,
     url: Url,
+    loopback_only: bool,
     request_id: Arc<AtomicU64>,
 }
 
@@ -200,14 +248,25 @@ impl fmt::Debug for BitcoindRpcClient {
         formatter
             .debug_struct("BitcoindRpcClient")
             .field("url", &"[redacted]")
+            .field("loopback_only", &self.loopback_only)
             .finish_non_exhaustive()
     }
 }
 
 impl BitcoindRpcClient {
     pub fn new(url: &str, username: &str, password: &str) -> Result<Self, BitcoindRpcError> {
-        let url = Url::parse(url)
+        let endpoint = Url::parse(url)
             .map_err(|_| BitcoindRpcError::Other("Invalid bitcoinrpc.url".to_string()))?;
+        Self::build(endpoint, username, password, ClientBuilder::new(), false)
+    }
+
+    fn build(
+        url: Url,
+        username: &str,
+        password: &str,
+        builder: ClientBuilder,
+        loopback_only: bool,
+    ) -> Result<Self, BitcoindRpcError> {
         let mut headers = HeaderMap::new();
         let mut authorization: HeaderValue = format!(
             "Basic {}",
@@ -218,16 +277,14 @@ impl BitcoindRpcClient {
         authorization.set_sensitive(true);
         headers.insert(AUTHORIZATION, authorization);
 
-        let client = reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .map_err(|error| {
-                BitcoindRpcError::Other(format!("Failed to create HTTP client: {error}"))
-            })?;
+        let client = builder.default_headers(headers).build().map_err(|error| {
+            BitcoindRpcError::Other(format!("Failed to create HTTP client: {error}"))
+        })?;
 
         Ok(Self {
             client,
             url,
+            loopback_only,
             request_id: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -275,6 +332,18 @@ impl BitcoindRpcClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Failed to read error body".to_string());
+            if self.loopback_only {
+                if let Ok(JsonRpcErrorResponse { error }) = serde_json::from_str(&error_body) {
+                    return Err(BitcoindRpcError::RpcError {
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
+                return Err(BitcoindRpcError::HttpError {
+                    status_code,
+                    message: "Local RPC request failed".to_string(),
+                });
+            }
             error!(
                 "Error reaching bitcoin node with status={:?}. Message={:?}",
                 status_code, error_body
@@ -474,12 +543,135 @@ mod tests {
     use super::*;
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{CompactTarget, Network};
-    use serde_json::Value;
+    use reqwest::Proxy;
+    use serde_json::{Value, json};
     use std::{io::Read, net::TcpListener, thread};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
     };
+
+    #[tokio::test]
+    async fn loopback_rpc_does_not_follow_redirects() {
+        let first = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", "http://127.0.0.1:1/redirect-target"),
+            )
+            .expect(1)
+            .mount(&first)
+            .await;
+        let config = BitcoinRpcConfig {
+            url: first.uri(),
+            username: "test".into(),
+            password: "test".into(),
+        };
+        let client = config.client(true).unwrap();
+        let error = client.request::<String>("test", vec![]).await.unwrap_err();
+        assert!(matches!(
+            error,
+            BitcoindRpcError::HttpError {
+                status_code: 307,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_rpc_preserves_json_rpc_error_from_http_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "result": null,
+                "error": {
+                    "code": -28,
+                    "message": "Loading block index"
+                },
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = BitcoinRpcConfig {
+            url: server.uri(),
+            username: "test".into(),
+            password: "test".into(),
+        };
+        let client = config.client(true).unwrap();
+
+        let error = client.request::<Value>("test", vec![]).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            BitcoindRpcError::RpcError {
+                code: -28,
+                message
+            } if message == "Loading block index"
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_rpc_hides_non_json_http_error_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_string("private reverse proxy response"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = BitcoinRpcConfig {
+            url: server.uri(),
+            username: "test".into(),
+            password: "test".into(),
+        };
+        let client = config.client(true).unwrap();
+
+        let error = client.request::<Value>("test", vec![]).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            BitcoindRpcError::HttpError {
+                status_code: 500,
+                ref message
+            } if message == "Local RPC request failed"
+        ));
+        assert!(!error.to_string().contains("private reverse proxy response"));
+    }
+
+    #[tokio::test]
+    async fn loopback_rpc_ignores_configured_proxy() {
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": 42,
+                "error": null
+            })))
+            .mount(&target)
+            .await;
+
+        let builder = ClientBuilder::new().proxy(Proxy::all("http://127.0.0.1:1").unwrap());
+        let client = BitcoindRpcClient::build(
+            loopback_rpc_url(&target.uri()).unwrap(),
+            "test",
+            "test",
+            loopback_client_builder(builder),
+            true,
+        )
+        .unwrap();
+        let block_count: u64 = client.request("getblockcount", vec![]).await.unwrap();
+        assert_eq!(block_count, 42);
+    }
+
+    #[test]
+    fn loopback_rpc_rejects_invalid_port_without_echoing_url() {
+        let error =
+            loopback_rpc_url("http://127.0.0.1:invalid/?token=private-test-value").unwrap_err();
+        assert!(error.to_string().contains("bitcoinrpc.url"));
+        assert!(!error.to_string().contains("private-test-value"));
+    }
 
     #[tokio::test]
     async fn test_bitcoin_client() {
