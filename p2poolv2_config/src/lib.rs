@@ -5,6 +5,10 @@
 use bitcoin::address::NetworkChecked;
 use bitcoin::{Address, Network};
 use bitcoindrpc::BitcoinRpcConfig;
+use config::{
+    Config as LayeredConfig, ConfigError as LayeredConfigError, Environment, File, Source,
+    ValueKind,
+};
 use p2poolv2_wallet::Address as ShareAddress;
 use serde::Deserialize;
 use std::marker::PhantomData;
@@ -454,6 +458,7 @@ where
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     pub listen_address: String,
     /// Peers to dial at startup and reconnect to with backoff. Optional;
@@ -744,6 +749,7 @@ impl Config {
     /// Load the config from `path`, apply `P2POOL_` environment overrides,
     /// and validate values that deserialization alone cannot check.
     pub fn load(path: &str) -> Result<Self, config::ConfigError> {
+        validate_configuration_roots(path, &["sim"])?;
         let config: Config = config::Config::builder()
             .add_source(config::File::with_name(path))
             // Nesting uses `__` so that a single `_` stays part of a field name.
@@ -988,10 +994,86 @@ impl Config {
     }
 }
 
+/// Validate the root keys in the regular node configuration sources.
+///
+/// `additional_sections` lets another binary accept its own top-level
+/// sections while reusing the node configuration. Unknown file sections and
+/// nested environment sections are rejected before deserialization so a
+/// misspelled privacy section cannot silently select the clearnet defaults.
+pub fn validate_configuration_roots(
+    path: &str,
+    additional_sections: &[&str],
+) -> Result<(), LayeredConfigError> {
+    //* Load the file independently so unknown sections cannot be masked.
+    let file_configuration = LayeredConfig::builder()
+        .add_source(File::with_name(path))
+        .build()?;
+    validate_top_level_keys(
+        &file_configuration,
+        additional_sections,
+        false,
+        "configuration file",
+    )?;
+
+    //* Load the environment independently so misspelled nested sections fail.
+    let environment_configuration = LayeredConfig::builder()
+        .add_source(
+            Environment::with_prefix("P2POOL")
+                .prefix_separator("_")
+                .separator("__"),
+        )
+        .build()?;
+    validate_top_level_keys(
+        &environment_configuration,
+        additional_sections,
+        true,
+        "P2POOL environment",
+    )
+}
+
+/// Reject unknown root keys while allowing the node sections, caller-owned
+/// sections, and legacy scalar environment keys.
+fn validate_top_level_keys(
+    configuration: &LayeredConfig,
+    additional_sections: &[&str],
+    allow_scalar_unknown_keys: bool,
+    source_name: &str,
+) -> Result<(), LayeredConfigError> {
+    let mut unknown_keys = configuration
+        .collect()?
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let known_section =
+                is_node_config_section(&key) || additional_sections.contains(&key.as_str());
+            let privacy_sensitive_scalar = key.starts_with("network_");
+            let allowed_scalar = allow_scalar_unknown_keys
+                && !privacy_sensitive_scalar
+                && !matches!(value.kind, ValueKind::Table(_));
+            (!known_section && !allowed_scalar).then_some(key)
+        })
+        .collect::<Vec<_>>();
+    unknown_keys.sort();
+    if unknown_keys.is_empty() {
+        Ok(())
+    } else {
+        Err(LayeredConfigError::Message(format!(
+            "unknown top-level key in {source_name}: {}",
+            unknown_keys.join(", ")
+        )))
+    }
+}
+
+fn is_node_config_section(key: &str) -> bool {
+    matches!(
+        key,
+        "network" | "store" | "stratum" | "bitcoinrpc" | "logging" | "api" | "electrum" | "forks"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{env, fs, io::Write, process};
     use temp_env::with_var;
     use tempfile::Builder;
     use tokio_test::assert_err;
@@ -1187,6 +1269,38 @@ mod tests {
     fn dns_seed_defaults_to_true_when_absent() {
         let config = Config::load("../config.sample.toml").unwrap();
         assert!(config.network.dns_seed);
+    }
+
+    #[test]
+    fn regular_node_accepts_a_shared_config_with_a_sim_section() {
+        let contents = format!(
+            "{}\n[sim]\nenabled = false\nminer_address = \"unused\"\n\
+             hashrate = 1.0\nblock_to_share_ratio = 1\n",
+            include_str!("../../config.sample.toml")
+        );
+        let config_path =
+            env::temp_dir().join(format!("p2poolv2-shared-sim-config-{}.toml", process::id()));
+        fs::write(&config_path, contents).unwrap();
+
+        let result = Config::load(config_path.to_str().unwrap());
+        fs::remove_file(config_path).unwrap();
+
+        result.unwrap();
+    }
+
+    #[test]
+    fn misspelled_network_section_is_rejected() {
+        let contents =
+            include_str!("../../config.sample.toml").replacen("[network]", "[netwrok]", 1);
+        let config_path =
+            env::temp_dir().join(format!("p2poolv2-netwrok-config-{}.toml", process::id()));
+        fs::write(&config_path, contents).unwrap();
+
+        let result = Config::load(config_path.to_str().unwrap());
+        fs::remove_file(config_path).unwrap();
+        let error = result.unwrap_err();
+
+        assert!(error.to_string().contains("netwrok"));
     }
 
     /// The sample config leaves `[electrum]` commented out, so the server is
@@ -1491,6 +1605,70 @@ mod tests {
             error.to_string(),
             "stratum.minimum_difficulty must not be above stratum.maximum_difficulty"
         );
+    }
+
+    #[test]
+    fn env_override_rejects_a_misspelled_network_section() {
+        with_var("P2POOL_NETWROK__ONLYNET", Some("onion"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert!(error.to_string().contains("netwrok"));
+        });
+    }
+
+    #[test]
+    fn env_override_rejects_a_misspelled_network_field() {
+        with_var("P2POOL_NETWORK__ONLY_NET", Some("onion"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert!(error.to_string().contains("only_net"));
+        });
+    }
+
+    #[test]
+    fn env_override_rejects_single_underscore_network_field() {
+        with_var("P2POOL_NETWORK_ONLYNET", Some("onion"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert!(error.to_string().contains("network_onlynet"));
+        });
+    }
+
+    #[test]
+    fn process_config_environment_key_remains_accepted() {
+        with_var("P2POOL_CONFIG", Some("/etc/p2poolv2/config.toml"), || {
+            Config::load("../config.sample.toml").unwrap();
+        });
+    }
+
+    #[test]
+    fn process_static_dir_environment_key_remains_accepted() {
+        with_var("P2POOL_STATIC_DIR", Some("/var/www/dashboard"), || {
+            Config::load("../config.sample.toml").unwrap();
+        });
+    }
+
+    #[test]
+    fn nested_process_config_environment_key_is_rejected() {
+        with_var("P2POOL_CONFIG__TYPO", Some("unexpected"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert!(error.to_string().contains("config"));
+        });
+    }
+
+    #[test]
+    fn nested_process_static_dir_environment_key_is_rejected() {
+        with_var("P2POOL_STATIC_DIR__TYPO", Some("unexpected"), || {
+            let error = Config::load("../config.sample.toml").unwrap_err();
+            assert!(error.to_string().contains("static_dir"));
+        });
+    }
+
+    #[test]
+    fn docker_sample_config_still_loads() {
+        Config::load("../config-docker.sample.toml").unwrap();
+    }
+
+    #[test]
+    fn load_test_config_still_loads() {
+        Config::load("../load-tests/jmeter-testing/config-load-test.toml").unwrap();
     }
 
     /// The exact keys docker/docker-compose.p2poolv2.yml sets, asserted

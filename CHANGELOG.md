@@ -92,6 +92,10 @@ so nodes don't all have to upgrade at the same time.
 
 ### Changed
 
+- Configuration loading rejects unknown top-level sections and unknown
+  `[network]` fields instead of silently ignoring misspellings. Operators
+  carrying old configurations must remove the obsolete
+  `rate_limit_window_secs` and `peer_inactivity_timeout_secs` network keys.
 - Bitcoin RPC configuration and client debug output omit the endpoint URL and
   credentials.
 
