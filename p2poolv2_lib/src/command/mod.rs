@@ -43,7 +43,7 @@ pub enum Command {
     /// Get enriched info for all connected peers
     GetPeerInfos(oneshot::Sender<Vec<PeerInfoResponse>>),
     /// Add an IP to the runtime blocklist. Replies with an error when the
-    /// node refuses.
+    /// node refuses, as it does in Tor-only mode.
     BlockIp(IpAddr, oneshot::Sender<Result<(), String>>),
     /// Remove an IP from the runtime blocklist
     UnblockIp(IpAddr, oneshot::Sender<()>),

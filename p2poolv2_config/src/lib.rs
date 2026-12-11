@@ -484,6 +484,9 @@ pub struct NetworkConfig {
     /// Optional external address override for nodes behind NAT.
     /// If set, this address is advertised to peers via the identify protocol.
     /// Format: Multiaddr string, e.g. "/ip4/203.0.113.1/tcp/6884"
+    /// With `onlynet = ["onion"]` it must be the node's onion address, e.g.
+    /// "/onion3/<56 base32 characters>:56886", like Bitcoin Core's
+    /// `-externalip` for an onion service.
     #[serde(default)]
     pub external_address: Option<String>,
     // Fall back to the built-in DNS seeds for this network when no peer is
@@ -492,7 +495,35 @@ pub struct NetworkConfig {
     // to rely only on dial_peers.
     #[serde(default = "default_dns_seed")]
     pub dns_seed: bool,
+    /// SOCKS5 proxy for outbound peer connections, like Bitcoin Core's
+    /// `-proxy`: the tor daemon's SOCKS port as an IP literal and port, for
+    /// example "127.0.0.1:9050". A hostname is rejected, because resolving
+    /// it would itself be a DNS lookup outside Tor. Used only together with
+    /// `onlynet = ["onion"]`.
+    /// A proxy outside loopback exposes the clear
+    /// SOCKS hop and destination onion names to the intervening network.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Networks to make peer connections on, like Bitcoin Core's `-onlynet`.
+    /// Empty (the default) keeps plain TCP networking. `["onion"]` makes the
+    /// node Tor-only: every peer connection goes through `proxy` to an onion
+    /// address and nothing is dialed directly. No other value is supported
+    /// yet.
+    /// This transport applies that rule to outbound peer dials; inbound onion
+    /// peers arrive through the separately configured loopback listener.
+    #[serde(default)]
+    pub onlynet: Vec<String>,
 }
+
+impl NetworkConfig {
+    /// Whether `onlynet` asks for Tor-only networking.
+    pub fn is_onion_only(&self) -> bool {
+        self.onlynet == [ONLYNET_ONION]
+    }
+}
+
+/// The `onlynet` value for Tor-only networking, as Bitcoin Core spells it.
+pub const ONLYNET_ONION: &str = "onion";
 
 fn default_dns_seed() -> bool {
     true
@@ -523,6 +554,8 @@ impl Default for NetworkConfig {
             blocked_ips: vec![],
             external_address: None,
             dns_seed: true,
+            proxy: None,
+            onlynet: vec![],
         }
     }
 }
@@ -1271,6 +1304,16 @@ mod tests {
         assert!(config.network.dns_seed);
     }
 
+    /// The sample config leaves `proxy` and `onlynet` commented out, so the
+    /// node keeps plain TCP networking.
+    #[test]
+    fn tor_defaults_to_disabled_when_proxy_and_onlynet_absent() {
+        let config = Config::load("../config.sample.toml").unwrap();
+        assert_eq!(config.network.proxy, None);
+        assert!(config.network.onlynet.is_empty());
+        assert!(!config.network.is_onion_only());
+    }
+
     #[test]
     fn regular_node_accepts_a_shared_config_with_a_sim_section() {
         let contents = format!(
@@ -1301,6 +1344,74 @@ mod tests {
         let error = result.unwrap_err();
 
         assert!(error.to_string().contains("netwrok"));
+    }
+
+    #[test]
+    fn misspelled_network_proxy_is_rejected() {
+        let contents = include_str!("../../config.sample.toml").replacen(
+            "# proxy = \"127.0.0.1:9050\"",
+            "proxxy = \"127.0.0.1:9050\"",
+            1,
+        );
+        let config_path =
+            env::temp_dir().join(format!("p2poolv2-proxxy-config-{}.toml", process::id()));
+        fs::write(&config_path, contents).unwrap();
+
+        let result = Config::load(config_path.to_str().unwrap());
+        fs::remove_file(config_path).unwrap();
+        let error = result.unwrap_err();
+
+        assert!(error.to_string().contains("proxxy"));
+    }
+
+    #[test]
+    fn misspelled_network_onlynet_is_rejected() {
+        let contents = include_str!("../../config.sample.toml").replacen(
+            "# onlynet = [\"onion\"]",
+            "only_net = [\"onion\"]",
+            1,
+        );
+        let config_path =
+            env::temp_dir().join(format!("p2poolv2-only-net-config-{}.toml", process::id()));
+        fs::write(&config_path, contents).unwrap();
+
+        let result = Config::load(config_path.to_str().unwrap());
+        fs::remove_file(config_path).unwrap();
+        let error = result.unwrap_err();
+
+        assert!(error.to_string().contains("only_net"));
+    }
+
+    #[test]
+    fn proxy_and_onlynet_values_are_parsed() {
+        let network: NetworkConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                "listen_address = \"/ip4/127.0.0.1/tcp/56886\"\n\
+                 max_pending_incoming = 10\nmax_pending_outgoing = 10\n\
+                 max_established_incoming = 50\nmax_established_outgoing = 50\n\
+                 max_established_per_peer = 2\nmax_workbase_per_second = 10\n\
+                 max_userworkbase_per_second = 10\nmax_miningshare_per_second = 100\n\
+                 max_inventory_per_second = 100\nmax_transaction_per_second = 100\n\
+                 max_requests_per_second = 100\ndial_timeout_secs = 30\n\
+                 proxy = \"127.0.0.1:9050\"\nonlynet = [\"onion\"]\n",
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(network.proxy, Some("127.0.0.1:9050".to_string()));
+        assert_eq!(network.onlynet, vec!["onion".to_string()]);
+        assert!(network.is_onion_only());
+    }
+
+    #[test]
+    fn onlynet_with_another_network_is_not_onion_only() {
+        let network = NetworkConfig {
+            onlynet: vec!["onion".to_string(), "ipv4".to_string()],
+            ..NetworkConfig::default()
+        };
+        assert!(!network.is_onion_only());
     }
 
     /// The sample config leaves `[electrum]` commented out, so the server is
