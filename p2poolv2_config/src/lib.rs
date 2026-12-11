@@ -1379,6 +1379,21 @@ mod tests {
         assert!(config.validate_stratum_difficulties().is_ok());
     }
 
+    #[test]
+    fn validate_accepts_start_difficulty_above_maximum() {
+        let mut config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        config.stratum.start_difficulty = 10000;
+        config.stratum.minimum_difficulty = 100;
+        config.stratum.maximum_difficulty = Some(5000);
+
+        assert!(config.validate_stratum_difficulties().is_ok());
+    }
+
     /// The exact keys docker/docker-compose.p2poolv2.yml sets, asserted
     /// together so the container and the config schema cannot drift apart.
     ///
