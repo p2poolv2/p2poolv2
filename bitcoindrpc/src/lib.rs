@@ -4,6 +4,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::consensus::encode::serialize_hex;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
@@ -86,12 +87,13 @@ pub struct BitcoinRpcConfig {
 }
 
 /// Custom Debug to redact passwords
+/// The endpoint URL and username are redacted as well.
 impl std::fmt::Debug for BitcoinRpcConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("BitcoinRpcConfig")
-            .field("url", &self.url)
-            .field("username", &self.username)
+            .field("url", &"[redacted]")
+            .field("username", &"[redacted]")
             .field("password", &"[redacted]")
             .finish()
     }
@@ -184,7 +186,7 @@ pub struct GetNetworkInfo {
     pub version: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(dead_code)]
 pub struct BitcoindRpcClient {
     client: reqwest::Client,
@@ -192,23 +194,33 @@ pub struct BitcoindRpcClient {
     request_id: Arc<AtomicU64>,
 }
 
+impl fmt::Debug for BitcoindRpcClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BitcoindRpcClient")
+            .field("url", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
 impl BitcoindRpcClient {
     pub fn new(url: &str, username: &str, password: &str) -> Result<Self, BitcoindRpcError> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!(
-                "Basic {}",
-                STANDARD.encode(format!("{username}:{password}"))
-            )
-            .parse()
-            .map_err(|e| BitcoindRpcError::Other(format!("Invalid header: {e}")))?,
-        );
+        let mut headers = HeaderMap::new();
+        let mut authorization: HeaderValue = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{username}:{password}"))
+        )
+        .parse()
+        .map_err(|error| BitcoindRpcError::Other(format!("Invalid header: {error}")))?;
+        authorization.set_sensitive(true);
+        headers.insert(AUTHORIZATION, authorization);
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .build()
-            .map_err(|e| BitcoindRpcError::Other(format!("Failed to create HTTP client: {e}")))?;
+            .map_err(|error| {
+                BitcoindRpcError::Other(format!("Failed to create HTTP client: {error}"))
+            })?;
 
         Ok(Self {
             client,
@@ -1131,5 +1143,38 @@ mod tests {
         };
 
         assert!(!error.is_invalid_parameter());
+    }
+
+    #[test]
+    fn rpc_config_debug_output_redacts_url_and_credentials() {
+        let config = BitcoinRpcConfig {
+            url: "http://user:private-url@127.0.0.1:8332".to_string(),
+            username: "private-username".to_string(),
+            password: "private-password".to_string(),
+        };
+        let output = format!("{config:?}");
+        assert!(!output.contains("private-url"));
+        assert!(!output.contains("private-username"));
+        assert!(!output.contains("private-password"));
+    }
+
+    #[test]
+    fn rpc_client_debug_output_redacts_url_and_authorization() {
+        let encoded_credentials = STANDARD.encode("private-user:private-password");
+        let client = BitcoindRpcClient::new(
+            "http://private-user:private-url@127.0.0.1:8332/?token=private-token",
+            "private-user",
+            "private-password",
+        )
+        .unwrap();
+
+        let output = format!("{client:?}");
+
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("private-url"));
+        assert!(!output.contains("private-token"));
+        assert!(!output.contains("private-user"));
+        assert!(!output.contains("private-password"));
+        assert!(!output.contains(&encoded_credentials));
     }
 }
