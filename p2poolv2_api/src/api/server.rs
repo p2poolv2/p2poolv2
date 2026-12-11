@@ -192,8 +192,8 @@ pub async fn start_api_server(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = build_router(app_state, app_config);
 
-    let addresses = resolve_addresses(&config.hostname, config.port).await?;
-    let (listeners, actual_port) = bind_addresses(&addresses).await?;
+    let addresses = resolve_addresses(&config.hostname, config.port, "API server").await?;
+    let (listeners, actual_port) = bind_addresses(&addresses, "API server").await?;
 
     //* Fan the single shutdown signal out to every listener.
     let (stop_sender, stop_receiver) = watch::channel(false);
