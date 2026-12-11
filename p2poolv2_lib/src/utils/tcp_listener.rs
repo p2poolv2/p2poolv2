@@ -7,6 +7,19 @@ use std::net::SocketAddr;
 use tokio::net::{TcpListener, lookup_host};
 use tracing::{info, warn};
 
+/// Resolve `hostname` and bind every resolved address on one shared port.
+///
+/// See `resolve_addresses` and `bind_addresses` for how duplicates,
+/// port 0 and addresses that fail to bind are handled.
+pub async fn bind_tcp_listeners(
+    hostname: &str,
+    port: u16,
+    server_name: &str,
+) -> Result<(Vec<TcpListener>, u16), io::Error> {
+    let addresses = resolve_addresses(hostname, port, server_name).await?;
+    bind_addresses(&addresses, server_name).await
+}
+
 /// Resolve the configured hostname and port to the socket addresses to
 /// bind, in resolver order with duplicates removed.
 ///
@@ -15,7 +28,7 @@ use tracing::{info, warn};
 /// would log a spurious bind failure. A lookup failure is returned with
 /// the server name, hostname and port added, so the operator can tell
 /// which configured hostname failed to resolve.
-pub async fn resolve_addresses(
+async fn resolve_addresses(
     hostname: &str,
     port: u16,
     server_name: &str,
@@ -49,7 +62,7 @@ pub async fn resolve_addresses(
 /// matching Bitcoin Core's RPC server: startup succeeds as long as at
 /// least one address binds, and each failed address is reported in the
 /// log.
-pub async fn bind_addresses(
+async fn bind_addresses(
     addresses: &[SocketAddr],
     server_name: &str,
 ) -> Result<(Vec<TcpListener>, u16), io::Error> {
@@ -87,6 +100,19 @@ pub async fn bind_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn test_bind_tcp_listeners_accepts_ipv6_literal() {
+        let (listeners, port) = bind_tcp_listeners("::1", 0, "Test server").await.unwrap();
+
+        assert_ne!(port, 0);
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(
+            listeners[0].local_addr().unwrap().ip(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+    }
 
     #[tokio::test]
     #[cfg_attr(target_os = "macos", ignore)] // macOS doesn't support two localhost addresses

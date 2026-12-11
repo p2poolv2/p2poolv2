@@ -16,7 +16,7 @@ use axum::{
 use p2poolv2_lib::monitoring_events::MonitoringEventSender;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::stratum::work::tracker::{JobTracker, parse_coinbase};
-use p2poolv2_lib::utils::tcp_listener::{bind_addresses, resolve_addresses};
+use p2poolv2_lib::utils::tcp_listener::bind_tcp_listeners;
 use p2poolv2_lib::{
     accounting::{payout::simple_pplns::SimplePplnsShare, stats::metrics::MetricsHandle},
     config::{ApiConfig, Chain},
@@ -192,8 +192,8 @@ pub async fn start_api_server(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = build_router(app_state, app_config);
 
-    let addresses = resolve_addresses(&config.hostname, config.port, "API server").await?;
-    let (listeners, actual_port) = bind_addresses(&addresses, "API server").await?;
+    let (listeners, actual_port) =
+        bind_tcp_listeners(&config.hostname, config.port, "API server").await?;
 
     //* Fan the single shutdown signal out to every listener.
     let (stop_sender, stop_receiver) = watch::channel(false);
