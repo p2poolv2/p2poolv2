@@ -7,6 +7,32 @@ use std::net::SocketAddr;
 use tokio::net::{TcpListener, lookup_host};
 use tracing::{info, warn};
 
+/// TCP listeners bound to every available address resolved from one
+/// hostname, all on one shared port.
+#[derive(Debug)]
+pub struct TcpListenerSet {
+    listeners: Vec<TcpListener>,
+    port: u16,
+}
+
+impl TcpListenerSet {
+    /// Resolve `hostname` and bind every available address on one shared port.
+    pub async fn bind(hostname: &str, port: u16, server_name: &str) -> Result<Self, io::Error> {
+        let (listeners, port) = bind_tcp_listeners(hostname, port, server_name).await?;
+        Ok(Self { listeners, port })
+    }
+
+    /// Return the port shared by every bound listener.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Return the address of the first bound listener.
+    pub fn first_local_addr(&self) -> io::Result<SocketAddr> {
+        self.listeners[0].local_addr()
+    }
+}
+
 /// Resolve `hostname` and bind every resolved address on one shared port.
 ///
 /// See `resolve_addresses` and `bind_addresses` for how duplicates,
@@ -186,6 +212,17 @@ mod tests {
             error
                 .to_string()
                 .starts_with("Test server could not resolve invalid\0hostname:0")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_listener_set_binds_ipv6_literal() {
+        let listeners = TcpListenerSet::bind("::1", 0, "Test server").await.unwrap();
+
+        assert_ne!(listeners.port(), 0);
+        assert_eq!(
+            listeners.first_local_addr().unwrap(),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, listeners.port()))
         );
     }
 }
