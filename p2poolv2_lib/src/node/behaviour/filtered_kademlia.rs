@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::node::tor;
 use libp2p::core::Endpoint;
 use libp2p::core::transport::PortUse;
 use libp2p::kad::{self, store::MemoryStore};
@@ -10,21 +11,39 @@ use libp2p::swarm::{
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{Multiaddr, PeerId};
+use std::error::Error;
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::task::{Context, Poll};
 
-/// Kademlia behaviour wrapper that sees every dial candidate Kademlia
-/// returns. Addresses returned by an active Kademlia query are temporary
-/// dial candidates and do not necessarily enter the routing table before
-/// libp2p schedules the dial, so a routing-table check alone cannot vet
-/// them. For now every call is passed through unchanged.
+/// Kademlia behaviour whose dial candidates stay inside the configured
+/// transport boundary. Addresses returned by an active Kademlia query are
+/// temporary dial candidates and do not necessarily enter the routing table
+/// before libp2p schedules the dial.
+///
+/// Libp2p appends addresses returned by this behaviour to explicit addresses
+/// already supplied by the dial request. Because those explicit addresses
+/// cannot be removed here, an onion-only dial containing any non-onion
+/// explicit address is denied as a whole.
 pub struct FilteredKademlia {
     inner: kad::Behaviour<MemoryStore>,
+    onion_only: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct DialOutsideTransportBoundary;
+
+impl fmt::Display for DialOutsideTransportBoundary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("dial address is outside the configured transport boundary")
+    }
+}
+
+impl Error for DialOutsideTransportBoundary {}
+
 impl FilteredKademlia {
-    pub(super) fn new(inner: kad::Behaviour<MemoryStore>) -> Self {
-        Self { inner }
+    pub(super) fn new(inner: kad::Behaviour<MemoryStore>, onion_only: bool) -> Self {
+        Self { inner, onion_only }
     }
 }
 
@@ -78,12 +97,23 @@ impl NetworkBehaviour for FilteredKademlia {
         addresses: &[Multiaddr],
         effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
-        self.inner.handle_pending_outbound_connection(
+        if self.onion_only
+            && addresses
+                .iter()
+                .any(|address| tor::onion_target(address).is_none())
+        {
+            return Err(ConnectionDenied::new(DialOutsideTransportBoundary));
+        }
+
+        let mut discovered_addresses = self.inner.handle_pending_outbound_connection(
             connection_id,
             peer,
             addresses,
             effective_role,
-        )
+        )?;
+        discovered_addresses
+            .retain(|address| !self.onion_only || tor::onion_target(address).is_some());
+        Ok(discovered_addresses)
     }
 
     fn handle_established_outbound_connection(
@@ -131,12 +161,120 @@ mod tests {
     use libp2p::multiaddr::Protocol;
 
     #[test]
+    fn onion_only_kademlia_returns_only_onion_dial_candidates() {
+        let local_peer = PeerId::random();
+        let store = MemoryStore::new(local_peer);
+        let config = kad::Config::new(libp2p::StreamProtocol::new("/p2poolv2/test/kad/1.0.0"));
+        let inner = kad::Behaviour::with_config(local_peer, store, config);
+        let mut kademlia = FilteredKademlia::new(inner, true);
+        let remote_peer = PeerId::random();
+        let onion: Multiaddr =
+            "/onion3/2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wyd:56886"
+                .parse()
+                .unwrap();
+        let clearnet: Multiaddr = "/ip4/93.184.216.34/tcp/56886".parse().unwrap();
+        kademlia.add_address(&remote_peer, clearnet);
+        kademlia.add_address(&remote_peer, onion.clone());
+
+        let addresses = kademlia
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(1),
+                Some(remote_peer),
+                &[],
+                Endpoint::Dialer,
+            )
+            .unwrap();
+
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0], onion.with(Protocol::P2p(remote_peer)));
+    }
+
+    #[test]
+    fn onion_only_kademlia_returns_no_clearnet_dial_candidate() {
+        let local_peer = PeerId::random();
+        let store = MemoryStore::new(local_peer);
+        let config = kad::Config::new(libp2p::StreamProtocol::new("/p2poolv2/test/kad/1.0.0"));
+        let inner = kad::Behaviour::with_config(local_peer, store, config);
+        let mut kademlia = FilteredKademlia::new(inner, true);
+        let remote_peer = PeerId::random();
+        let clearnet: Multiaddr = "/ip4/93.184.216.34/tcp/56886".parse().unwrap();
+        kademlia.add_address(&remote_peer, clearnet);
+
+        let addresses = kademlia
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(1),
+                Some(remote_peer),
+                &[],
+                Endpoint::Dialer,
+            )
+            .unwrap();
+
+        assert!(addresses.is_empty());
+    }
+
+    #[test]
+    fn onion_only_kademlia_denies_explicit_clearnet_dial_candidates() {
+        let local_peer = PeerId::random();
+        let store = MemoryStore::new(local_peer);
+        let config = kad::Config::new(libp2p::StreamProtocol::new("/p2poolv2/test/kad/1.0.0"));
+        let inner = kad::Behaviour::with_config(local_peer, store, config);
+        let mut kademlia = FilteredKademlia::new(inner, true);
+        let remote_peer = PeerId::random();
+        let clearnet: Multiaddr = "/ip4/93.184.216.34/tcp/56886".parse().unwrap();
+
+        let error = kademlia
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(1),
+                Some(remote_peer),
+                &[clearnet],
+                Endpoint::Dialer,
+            )
+            .unwrap_err();
+
+        assert!(
+            error
+                .downcast_ref::<DialOutsideTransportBoundary>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn onion_only_kademlia_denies_mixed_explicit_dial_candidates() {
+        let local_peer = PeerId::random();
+        let store = MemoryStore::new(local_peer);
+        let config = kad::Config::new(libp2p::StreamProtocol::new("/p2poolv2/test/kad/1.0.0"));
+        let inner = kad::Behaviour::with_config(local_peer, store, config);
+        let mut kademlia = FilteredKademlia::new(inner, true);
+        let remote_peer = PeerId::random();
+        let onion: Multiaddr =
+            "/onion3/2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wyd:56886"
+                .parse()
+                .unwrap();
+        let clearnet: Multiaddr = "/ip4/93.184.216.34/tcp/56886".parse().unwrap();
+
+        let error = kademlia
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(1),
+                Some(remote_peer),
+                &[onion, clearnet],
+                Endpoint::Dialer,
+            )
+            .unwrap_err();
+
+        assert!(
+            error
+                .downcast_ref::<DialOutsideTransportBoundary>()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn tcp_kademlia_keeps_existing_dial_candidate_behavior() {
         let local_peer = PeerId::random();
         let store = MemoryStore::new(local_peer);
         let config = kad::Config::new(libp2p::StreamProtocol::new("/p2poolv2/test/kad/1.0.0"));
         let inner = kad::Behaviour::with_config(local_peer, store, config);
-        let mut kademlia = FilteredKademlia::new(inner);
+        let mut kademlia = FilteredKademlia::new(inner, false);
         let remote_peer = PeerId::random();
         let onion: Multiaddr =
             "/onion3/2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wyd:56886"
