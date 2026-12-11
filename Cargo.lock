@@ -3212,6 +3212,7 @@ dependencies = [
  "p2poolv2_lib",
  "p2poolv2_node",
  "serde",
+ "tempfile",
  "tokio",
  "tracing",
 ]
