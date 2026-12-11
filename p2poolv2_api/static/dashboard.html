@@ -180,6 +180,18 @@
                       ></td>
                     </tr>
                     <tr>
+                      <th scope="row">Chain Tip Difficulty</th>
+                      <td
+                        x-text="tipDifficultyHashrate != null ? difficultyFromBits(hashrateWindowShares[0].bits) + ' (' + formatHashrate(tipDifficultyHashrate) + ')' : 'N/A'"
+                      ></td>
+                    </tr>
+                    <tr>
+                      <th scope="row">100-block Hashrate</th>
+                      <td
+                        x-text="sharechainHashrate != null ? formatHashrate(sharechainHashrate) : 'N/A'"
+                      ></td>
+                    </tr>
+                    <tr>
                       <th scope="row">Total Work</th>
                       <td>
                         <code x-text="chainInfo.total_work || 'N/A'"></code>
