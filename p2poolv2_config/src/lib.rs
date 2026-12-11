@@ -788,6 +788,11 @@ impl Config {
                 "stratum.minimum_difficulty must be non-zero".to_string(),
             ));
         }
+        if self.stratum.maximum_difficulty == Some(0) {
+            return Err(config::ConfigError::Message(
+                "stratum.maximum_difficulty must be non-zero".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -1339,6 +1344,24 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "stratum.minimum_difficulty must be non-zero"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_zero_maximum_difficulty() {
+        let mut config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        config.stratum.maximum_difficulty = Some(0);
+
+        let error = config.validate_stratum_difficulties().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "stratum.maximum_difficulty must be non-zero"
         );
     }
 
