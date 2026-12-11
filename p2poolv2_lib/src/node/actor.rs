@@ -55,7 +55,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// NodeHandle provides an interface to interact with a Node running in a separate task
 #[derive(Clone)]
@@ -141,8 +141,8 @@ impl NodeHandle {
         Ok(rx.await?)
     }
 
-    /// Add an IP to the runtime blocklist. Returns the node's refusal as
-    /// an error.
+    /// Add an IP to the runtime blocklist. Fails in Tor-only mode, where
+    /// every onion peer arrives from loopback.
     pub async fn block_ip(&self, ip: std::net::IpAddr) -> Result<(), Box<dyn Error + Send + Sync>> {
         let (tx, rx) = oneshot::channel();
         self.command_tx.send(Command::BlockIp(ip, tx)).await?;
@@ -731,9 +731,12 @@ impl NodeActor {
                 }
             }
             Command::BlockIp(ip, tx) => {
-                info!("Blocking IP {ip} via runtime command");
-                self.node.connection_tracker.block_ip(ip);
-                let _ = tx.send(Ok(()));
+                let result = self.node.block_ip(ip);
+                match &result {
+                    Ok(()) => info!("Blocking IP {ip} via runtime command"),
+                    Err(message) => warn!("Refused to block IP {ip}: {message}"),
+                }
+                let _ = tx.send(result);
             }
             Command::UnblockIp(ip, tx) => {
                 info!("Unblocking IP {ip} via runtime command");
