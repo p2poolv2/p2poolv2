@@ -759,6 +759,7 @@ impl Config {
             .try_deserialize()?;
         config.validate_api_port()?;
         config.validate_max_requests_per_second()?;
+        config.validate_stratum_difficulties()?;
         Ok(config)
     }
 
@@ -769,6 +770,17 @@ impl Config {
         if self.api.port == 0 {
             return Err(config::ConfigError::Message(
                 "api.port must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the stratum difficulty settings. `load` calls this; any
+    /// other loader of a `Config` should call it too.
+    pub fn validate_stratum_difficulties(&self) -> Result<(), config::ConfigError> {
+        if self.stratum.start_difficulty == 0 {
+            return Err(config::ConfigError::Message(
+                "stratum.start_difficulty must be non-zero".to_string(),
             ));
         }
         Ok(())
@@ -947,7 +959,9 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use temp_env::with_var;
+    use tempfile::Builder;
     use tokio_test::assert_err;
 
     #[test]
@@ -1258,6 +1272,51 @@ mod tests {
                 "network.max_requests_per_second must be non-zero"
             );
         });
+    }
+
+    #[test]
+    fn validate_accepts_sample_stratum_difficulties() {
+        let config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+
+        assert!(config.validate_stratum_difficulties().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_zero_start_difficulty() {
+        let mut config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        config.stratum.start_difficulty = 0;
+
+        let error = config.validate_stratum_difficulties().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "stratum.start_difficulty must be non-zero"
+        );
+    }
+
+    #[test]
+    fn load_rejects_zero_start_difficulty_in_file() {
+        let sample = include_str!("../../config.sample.toml")
+            .replace("start_difficulty = 10000", "start_difficulty = 0");
+        let mut file = Builder::new().suffix(".toml").tempfile().unwrap();
+        file.write_all(sample.as_bytes()).unwrap();
+
+        let error = Config::load(file.path().to_str().unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "stratum.start_difficulty must be non-zero"
+        );
     }
 
     /// The exact keys docker/docker-compose.p2poolv2.yml sets, asserted
