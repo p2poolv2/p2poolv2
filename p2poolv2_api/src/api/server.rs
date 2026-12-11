@@ -1198,4 +1198,15 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
     }
+
+    #[tokio::test]
+    async fn test_resolve_addresses_adds_context_to_lookup_errors() {
+        let error = resolve_addresses("invalid\0hostname", 0).await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("API server could not resolve invalid\0hostname:0")
+        );
+    }
 }
