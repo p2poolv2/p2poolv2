@@ -1365,6 +1365,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn validate_accepts_equal_minimum_and_maximum_difficulty() {
+        let mut config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        config.stratum.minimum_difficulty = 100;
+        config.stratum.maximum_difficulty = Some(100);
+
+        assert!(config.validate_stratum_difficulties().is_ok());
+    }
+
     /// The exact keys docker/docker-compose.p2poolv2.yml sets, asserted
     /// together so the container and the config schema cannot drift apart.
     ///
