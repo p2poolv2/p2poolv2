@@ -6,6 +6,7 @@ mod filtered_kademlia;
 pub mod request_response;
 use crate::config::Config;
 use bitcoin::BlockHash;
+pub(crate) use filtered_kademlia::DialOutsideTransportBoundary;
 use filtered_kademlia::FilteredKademlia;
 use libp2p::connection_limits;
 use libp2p::ping;
@@ -95,7 +96,7 @@ impl P2PoolBehaviour {
         let ping_behaviour = ping::Behaviour::new(ping_config);
 
         let behaviour = P2PoolBehaviour {
-            kademlia: FilteredKademlia::new(kademlia_behaviour),
+            kademlia: FilteredKademlia::new(kademlia_behaviour, config.network.is_onion_only()),
             identify: identify_behaviour,
             ping: ping_behaviour,
             request_response: RequestResponseBehaviour::with_codec(
