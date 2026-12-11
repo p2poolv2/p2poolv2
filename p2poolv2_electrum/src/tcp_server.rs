@@ -8,10 +8,11 @@ use crate::tip::{TipSender, publish_tip, run_tip_watcher};
 use p2poolv2_lib::config::ElectrumConfig;
 use p2poolv2_lib::monitoring_events::MonitoringEventSender;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
+use p2poolv2_lib::utils::tcp_listener::TcpListenerSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -57,7 +58,7 @@ pub(crate) async fn run_server(
     shutdown: CancellationToken,
     ready_tx: Option<oneshot::Sender<SocketAddr>>,
 ) -> Result<(), ElectrumServerError> {
-    let (listener, local_address) = bind(config).await?;
+    let (mut listener, local_address) = bind(config).await?;
 
     // Publish the first tip before accepting. Subscribing to events first
     // means a tip change during the read still wakes the watcher.
@@ -78,7 +79,7 @@ pub(crate) async fn run_server(
     }
     let mut connections = JoinSet::new();
     let outcome = accept_loop(
-        &listener,
+        &mut listener,
         config.max_connections,
         chain_store_handle,
         &tip_sender,
@@ -99,17 +100,18 @@ pub(crate) async fn run_server(
 }
 
 /// Bind the configured address and read back the bound local address.
-async fn bind(config: &ElectrumConfig) -> Result<(TcpListener, SocketAddr), ElectrumServerError> {
+async fn bind(
+    config: &ElectrumConfig,
+) -> Result<(TcpListenerSet, SocketAddr), ElectrumServerError> {
     let address = format!("{}:{}", config.hostname, config.port);
-    let listener =
-        TcpListener::bind(&address)
-            .await
-            .map_err(|source| ElectrumServerError::Bind {
-                address: address.clone(),
-                source,
-            })?;
+    let listener = TcpListenerSet::bind(&config.hostname, config.port, "Electrum server")
+        .await
+        .map_err(|source| ElectrumServerError::Bind {
+            address: address.clone(),
+            source,
+        })?;
     let local_address = listener
-        .local_addr()
+        .first_local_addr()
         .map_err(|source| ElectrumServerError::Bind { address, source })?;
     Ok((listener, local_address))
 }
@@ -117,7 +119,7 @@ async fn bind(config: &ElectrumConfig) -> Result<(TcpListener, SocketAddr), Elec
 /// Accept connections until shutdown or too many consecutive accept
 /// failures. Finished connection tasks are reaped as they complete.
 async fn accept_loop(
-    listener: &TcpListener,
+    listener: &mut TcpListenerSet,
     max_connections: u32,
     chain_store_handle: &ChainStoreHandle,
     tip_sender: &TipSender,
@@ -236,7 +238,7 @@ mod tests {
     use crate::test_utils::{TestClient, build_current_test_chain, start_test_server, test_config};
     use crate::tip::read_tip;
     use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
-    use p2poolv2_lib::test_utils::setup_test_chain_store_handle;
+    use p2poolv2_lib::test_utils::{free_dual_stack_port, setup_test_chain_store_handle};
     use serde_json::json;
     use std::net::TcpListener as StdTcpListener;
     use tokio::time::timeout;
@@ -277,6 +279,46 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "result": null})
         );
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn server_accepts_dual_stack_hostname() {
+        let shutdown = CancellationToken::new();
+        let mut config = test_config();
+        config.hostname = "localhost".to_string();
+        config.port = free_dual_stack_port();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server_shutdown = shutdown.clone();
+        let (chain_store_handle, _store_dir) = setup_test_chain_store_handle(false).await;
+        let monitoring_event_sender = create_monitoring_event_channel();
+        let server = tokio::spawn(async move {
+            run_server(
+                &config,
+                &chain_store_handle,
+                &monitoring_event_sender,
+                server_shutdown,
+                Some(ready_tx),
+            )
+            .await
+        });
+        let port = ready_rx.await.unwrap().port();
+
+        let mut ipv6_client =
+            TestClient::connect(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).await;
+        assert_eq!(
+            ipv6_client.call(PING).await,
+            json!({"jsonrpc": "2.0", "id": 1, "result": null})
+        );
+
+        let mut ipv4_client = TestClient::connect(SocketAddr::from(([127, 0, 0, 1], port))).await;
+        assert_eq!(
+            ipv4_client.call(PING).await,
+            json!({"jsonrpc": "2.0", "id": 1, "result": null})
+        );
+        shutdown.cancel();
+
+        let result = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+        assert!(result.is_ok(), "unexpected: {result:?}");
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@ use crate::stratum::tls::{
 };
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
 use crate::stratum::work::tracker::JobTracker;
+use crate::utils::tcp_listener::TcpListenerSet;
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient};
 use std::error;
@@ -35,7 +36,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, split};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -301,7 +302,7 @@ impl StratumServer {
         }
 
         let bind_address = format!("{}:{}", self.hostname, self.port);
-        let listener = match TcpListener::bind(&bind_address).await {
+        let mut listener = match bind_plain_listener(&self.hostname, self.port).await {
             Ok(listener) => listener,
             Err(e) => {
                 error!("Failed to bind to {}: {}", bind_address, e);
@@ -309,7 +310,7 @@ impl StratumServer {
             }
         };
 
-        let tls_listener = match &self.tls {
+        let mut tls_listener = match &self.tls {
             Some(tls_settings) => Some(start_tls_listener(tls_settings, &self.hostname).await?),
             None => None,
         };
@@ -376,7 +377,7 @@ impl StratumServer {
                         }
                     }
                 }
-                tls_connection = accept_tls_connection(&tls_listener) => {
+                tls_connection = accept_tls_connection(&mut tls_listener) => {
                     match tls_connection {
                         Ok((stream, client_address, tls_acceptor)) => {
                             match connection_semaphore.clone().try_acquire_owned() {
@@ -418,6 +419,11 @@ impl StratumServer {
         }
         Ok(())
     }
+}
+
+/// Bind plain Stratum on every address resolved from the configured hostname.
+async fn bind_plain_listener(hostname: &str, port: u16) -> io::Result<TcpListenerSet> {
+    TcpListenerSet::bind(hostname, port, "Stratum server").await
 }
 
 /// Returns a default max connections value based on the OS soft file descriptor limit.
@@ -465,7 +471,7 @@ struct TlsReadyConnection {
 async fn start_tls_listener(
     tls_settings: &StratumTlsConfig,
     hostname: &str,
-) -> Result<(TcpListener, TlsAcceptor), Box<dyn error::Error + Send>> {
+) -> Result<(TcpListenerSet, TlsAcceptor), Box<dyn error::Error + Send>> {
     let current_key = spawn_certificate_reloader(
         tls_settings.cert_path.clone(),
         tls_settings.key_path.clone(),
@@ -480,7 +486,7 @@ async fn start_tls_listener(
             )))
         })?;
     let tls_bind_address = format!("{}:{}", hostname, tls_settings.port);
-    let listener = match TcpListener::bind(&tls_bind_address).await {
+    let listener = match bind_tls_listener(hostname, tls_settings.port).await {
         Ok(listener) => listener,
         Err(error) => {
             error!("Failed to bind the TLS listener: {error}");
@@ -489,6 +495,11 @@ async fn start_tls_listener(
     };
     info!("Stratum TLS listener bound to {}", tls_bind_address);
     Ok((listener, tls_acceptor))
+}
+
+/// Bind TLS Stratum on every address resolved from the configured hostname.
+async fn bind_tls_listener(hostname: &str, port: u16) -> io::Result<TcpListenerSet> {
+    TcpListenerSet::bind(hostname, port, "Stratum TLS listener").await
 }
 
 /// Run the TLS handshake for one connection in its own task.
@@ -536,7 +547,7 @@ fn spawn_tls_handshake(
 
 /// Wait for the next TLS connection, or forever when no TLS listener is bound.
 async fn accept_tls_connection(
-    listener: &Option<(TcpListener, TlsAcceptor)>,
+    listener: &mut Option<(TcpListenerSet, TlsAcceptor)>,
 ) -> io::Result<(TcpStream, SocketAddr, TlsAcceptor)> {
     match listener {
         Some((tcp_listener, tls_acceptor)) => {
@@ -932,12 +943,14 @@ mod stratum_server_tests {
     use crate::stratum::server;
     use crate::stratum::work::tracker::start_tracker_actor;
     use crate::test_utils::make_test_share_address;
-    use crate::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
+    use crate::test_utils::{
+        TestShareBlockBuilder, free_dual_stack_port, setup_test_chain_store_handle,
+    };
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoindrpc::test_utils::setup_mock_bitcoin_rpc;
     use p2poolv2_config::DEFAULT_VERSION_MASK;
     use rcgen::generate_simple_self_signed;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, BufWriter, duplex};
     use tokio::sync::mpsc;
@@ -1019,6 +1032,58 @@ mod stratum_server_tests {
 
         // Wait for the task to complete
         let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_plain_listener_accepts_dual_stack_hostname() {
+        let port = free_dual_stack_port();
+        let mut listeners = bind_plain_listener("localhost", port).await.unwrap();
+
+        let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv6_server, ipv6_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv6_server.local_addr().unwrap().ip(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(ipv6_client_address, ipv6_client.local_addr().unwrap());
+
+        let ipv4_client = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv4_server, ipv4_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv4_server.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(ipv4_client_address, ipv4_client.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_tls_listener_accepts_dual_stack_hostname() {
+        let port = free_dual_stack_port();
+        let mut listeners = bind_tls_listener("localhost", port).await.unwrap();
+
+        let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv6_server, ipv6_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv6_server.local_addr().unwrap().ip(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(ipv6_client_address, ipv6_client.local_addr().unwrap());
+
+        let ipv4_client = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let (ipv4_server, ipv4_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(
+            ipv4_server.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(ipv4_client_address, ipv4_client.local_addr().unwrap());
     }
 
     #[tokio::test]
