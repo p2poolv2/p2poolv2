@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::io;
-use std::net::SocketAddr;
-use tokio::net::{TcpListener, lookup_host};
+use std::{future::poll_fn, io, net::SocketAddr, task::Poll};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tracing::{info, warn};
 
 /// TCP listeners bound to every available address resolved from one
@@ -13,13 +12,18 @@ use tracing::{info, warn};
 pub struct TcpListenerSet {
     listeners: Vec<TcpListener>,
     port: u16,
+    next_listener: usize,
 }
 
 impl TcpListenerSet {
     /// Resolve `hostname` and bind every available address on one shared port.
     pub async fn bind(hostname: &str, port: u16, server_name: &str) -> Result<Self, io::Error> {
         let (listeners, port) = bind_tcp_listeners(hostname, port, server_name).await?;
-        Ok(Self { listeners, port })
+        Ok(Self {
+            listeners,
+            port,
+            next_listener: 0,
+        })
     }
 
     /// Return the port shared by every bound listener.
@@ -30,6 +34,29 @@ impl TcpListenerSet {
     /// Return the address of the first bound listener.
     pub fn first_local_addr(&self) -> io::Result<SocketAddr> {
         self.listeners[0].local_addr()
+    }
+
+    /// Accept a connection from any bound address.
+    ///
+    /// Polling starts after the listener that returned last, whether with a
+    /// connection or an error, so a busy or failing address cannot starve
+    /// the others.
+    pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        poll_fn(|context| {
+            let listener_count = self.listeners.len();
+            for offset in 0..listener_count {
+                let listener_index = (self.next_listener + offset) % listener_count;
+                match self.listeners[listener_index].poll_accept(context) {
+                    Poll::Ready(connection) => {
+                        self.next_listener = (listener_index + 1) % listener_count;
+                        return Poll::Ready(connection);
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -127,6 +154,7 @@ async fn bind_addresses(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv6Addr};
+    use tokio::time::{Duration, sleep, timeout};
 
     #[tokio::test]
     async fn test_bind_tcp_listeners_accepts_ipv6_literal() {
@@ -224,5 +252,97 @@ mod tests {
             listeners.first_local_addr().unwrap(),
             SocketAddr::from((Ipv6Addr::LOCALHOST, listeners.port()))
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(target_os = "macos", ignore)]
+    async fn test_listener_set_accepts_from_each_address() {
+        let addresses = [
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 2], 0)),
+        ];
+        let (listeners, port) = bind_addresses(&addresses, "Test server").await.unwrap();
+        let mut listeners = TcpListenerSet {
+            listeners,
+            port,
+            next_listener: 0,
+        };
+
+        assert_eq!(listeners.port(), port);
+        assert!(
+            timeout(Duration::from_millis(10), listeners.accept())
+                .await
+                .is_err()
+        );
+
+        let first_client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (first_server, first_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(first_server.local_addr().unwrap().ip(), addresses[0].ip());
+        assert_eq!(
+            first_client.peer_addr().unwrap(),
+            first_server.local_addr().unwrap()
+        );
+        assert_eq!(first_client_address, first_client.local_addr().unwrap());
+
+        let second_client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 2], port)))
+            .await
+            .unwrap();
+        let (second_server, second_client_address) = listeners.accept().await.unwrap();
+        assert_eq!(second_server.local_addr().unwrap().ip(), addresses[1].ip());
+        assert_eq!(
+            second_client.peer_addr().unwrap(),
+            second_server.local_addr().unwrap()
+        );
+        assert_eq!(second_client_address, second_client.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(target_os = "macos", ignore)]
+    async fn test_listener_set_rotates_between_ready_addresses() {
+        let addresses = [
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 2], 0)),
+        ];
+        let (listeners, port) = bind_addresses(&addresses, "Test server").await.unwrap();
+        let mut listeners = TcpListenerSet {
+            listeners,
+            port,
+            next_listener: 0,
+        };
+
+        //* Queue two clients on the first address and one on the second before accepting.
+        let _first_client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let _second_client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let _third_client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 2], port)))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(50)).await;
+
+        //* A scan that always starts at the first listener would return 1, 1, 2.
+        let (first_server, _) = listeners.accept().await.unwrap();
+        let (second_server, _) = listeners.accept().await.unwrap();
+        let (third_server, _) = listeners.accept().await.unwrap();
+        assert_eq!(first_server.local_addr().unwrap().ip(), addresses[0].ip());
+        assert_eq!(second_server.local_addr().unwrap().ip(), addresses[1].ip());
+        assert_eq!(third_server.local_addr().unwrap().ip(), addresses[0].ip());
+    }
+
+    #[tokio::test]
+    async fn test_listener_set_binds_and_accepts_ipv6_literal() {
+        let mut listeners = TcpListenerSet::bind("::1", 0, "Test server").await.unwrap();
+        let server_address = SocketAddr::from((Ipv6Addr::LOCALHOST, listeners.port()));
+
+        let client = TcpStream::connect(server_address).await.unwrap();
+        let (server, client_address) = listeners.accept().await.unwrap();
+
+        assert_eq!(server.local_addr().unwrap(), server_address);
+        assert_eq!(client.peer_addr().unwrap(), server_address);
+        assert_eq!(client_address, client.local_addr().unwrap());
     }
 }
