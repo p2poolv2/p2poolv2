@@ -793,6 +793,14 @@ impl Config {
                 "stratum.maximum_difficulty must be non-zero".to_string(),
             ));
         }
+        if let Some(maximum) = self.stratum.maximum_difficulty
+            && self.stratum.minimum_difficulty > maximum
+        {
+            return Err(config::ConfigError::Message(
+                "stratum.minimum_difficulty must not be above stratum.maximum_difficulty"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -1392,6 +1400,25 @@ mod tests {
         config.stratum.maximum_difficulty = Some(5000);
 
         assert!(config.validate_stratum_difficulties().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_minimum_difficulty_above_maximum() {
+        let mut config: Config = config::Config::builder()
+            .add_source(config::File::with_name("../config.sample.toml"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        config.stratum.minimum_difficulty = 100;
+        config.stratum.maximum_difficulty = Some(50);
+
+        let error = config.validate_stratum_difficulties().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "stratum.minimum_difficulty must not be above stratum.maximum_difficulty"
+        );
     }
 
     /// The exact keys docker/docker-compose.p2poolv2.yml sets, asserted
