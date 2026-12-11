@@ -4,6 +4,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::consensus::encode::serialize_hex;
+use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -190,7 +191,7 @@ pub struct GetNetworkInfo {
 #[allow(dead_code)]
 pub struct BitcoindRpcClient {
     client: reqwest::Client,
-    url: String,
+    url: Url,
     request_id: Arc<AtomicU64>,
 }
 
@@ -205,6 +206,8 @@ impl fmt::Debug for BitcoindRpcClient {
 
 impl BitcoindRpcClient {
     pub fn new(url: &str, username: &str, password: &str) -> Result<Self, BitcoindRpcError> {
+        let url = Url::parse(url)
+            .map_err(|_| BitcoindRpcError::Other("Invalid bitcoinrpc.url".to_string()))?;
         let mut headers = HeaderMap::new();
         let mut authorization: HeaderValue = format!(
             "Basic {}",
@@ -224,7 +227,7 @@ impl BitcoindRpcClient {
 
         Ok(Self {
             client,
-            url: url.to_string(),
+            url,
             request_id: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -242,15 +245,24 @@ impl BitcoindRpcClient {
             id,
         };
 
-        let response = match self.client.post(&self.url).json(&request).send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                let status_code = e.status().map(|s| s.as_u16());
+        let response = match self
+            .client
+            .post(self.url.clone())
+            .json(&request)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let error = error.without_url();
+                let status_code = error.status().map(|status| status.as_u16());
                 error!(
                     "HTTP request failed to bitcoin node: status={:?}, error={}",
-                    status_code, e
+                    status_code, error
                 );
-                return Err(BitcoindRpcError::Other(format!("HTTP request failed: {e}")));
+                return Err(BitcoindRpcError::Other(format!(
+                    "HTTP request failed: {error}"
+                )));
             }
         };
 
@@ -462,6 +474,8 @@ mod tests {
     use super::*;
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{CompactTarget, Network};
+    use serde_json::Value;
+    use std::{io::Read, net::TcpListener, thread};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
@@ -1176,5 +1190,31 @@ mod tests {
         assert!(!output.contains("private-user"));
         assert!(!output.contains("private-password"));
         assert!(!output.contains(&encoded_credentials));
+    }
+
+    #[tokio::test]
+    async fn failed_rpc_request_error_does_not_echo_url() {
+        //* Keep the listener bound for the whole test so no other test can
+        //* take its port. The server closes the connection after the request
+        //* starts, so the request fails without a response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request_start = [0u8; 1];
+            stream.read_exact(&mut request_start).unwrap();
+        });
+        let client = BitcoindRpcClient::new(
+            &format!("http://{address}/?token=private-test-value"),
+            "user",
+            "password",
+        )
+        .unwrap();
+        let error = client
+            .request::<Value>("getblockcount", vec![])
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(!error.to_string().contains("private-test-value"));
     }
 }
