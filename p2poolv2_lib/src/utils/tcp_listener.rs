@@ -46,12 +46,10 @@ impl TcpListenerSet {
             let listener_count = self.listeners.len();
             for offset in 0..listener_count {
                 let listener_index = (self.next_listener + offset) % listener_count;
-                match self.listeners[listener_index].poll_accept(context) {
-                    Poll::Ready(connection) => {
-                        self.next_listener = (listener_index + 1) % listener_count;
-                        return Poll::Ready(connection);
-                    }
-                    Poll::Pending => {}
+                if let Poll::Ready(connection) = self.listeners[listener_index].poll_accept(context)
+                {
+                    self.next_listener = (listener_index + 1) % listener_count;
+                    return Poll::Ready(connection);
                 }
             }
             Poll::Pending
