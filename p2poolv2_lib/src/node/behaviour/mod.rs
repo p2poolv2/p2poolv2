@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod filtered_kademlia;
 pub mod request_response;
 use crate::config::Config;
 use bitcoin::BlockHash;
+use filtered_kademlia::FilteredKademlia;
 use libp2p::connection_limits;
 use libp2p::ping;
 use libp2p::request_response::ProtocolSupport;
@@ -30,7 +32,7 @@ const PING_INTERVAL_SECS: u64 = 30;
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "P2PoolBehaviourEvent")]
 pub struct P2PoolBehaviour {
-    pub kademlia: kad::Behaviour<MemoryStore>,
+    pub kademlia: FilteredKademlia,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub request_response: RequestResponseBehaviour,
@@ -93,7 +95,7 @@ impl P2PoolBehaviour {
         let ping_behaviour = ping::Behaviour::new(ping_config);
 
         let behaviour = P2PoolBehaviour {
-            kademlia: kademlia_behaviour,
+            kademlia: FilteredKademlia::new(kademlia_behaviour),
             identify: identify_behaviour,
             ping: ping_behaviour,
             request_response: RequestResponseBehaviour::with_codec(
