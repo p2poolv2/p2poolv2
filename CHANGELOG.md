@@ -92,6 +92,9 @@ so nodes don't all have to upgrade at the same time.
 
 ### Changed
 
+- Bitcoin RPC configuration and client debug output omit the endpoint URL and
+  credentials.
+
 - The `/pplns_shares` API endpoint takes `start_time` and `end_time` as unix
   seconds instead of RFC 3339 strings, e.g.
   `/pplns_shares?start_time=1760730000&end_time=1760730600`. Clients sending
