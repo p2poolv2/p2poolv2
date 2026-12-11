@@ -36,6 +36,9 @@ use bitcoin::{
 #[cfg(any(test, feature = "test-utils"))]
 use std::str::FromStr;
 
+#[cfg(any(test, feature = "test-utils"))]
+use tokio::net::TcpListener as TokioTcpListener;
+
 // Imports only needed for internal tests
 #[cfg(any(test, feature = "test-utils"))]
 use crate::accounting::OutputPair;
@@ -1087,4 +1090,11 @@ impl TestShareHeaderBuilder {
             coinbase_proof: CoinbaseProof::default(),
         }
     }
+}
+
+/// A loopback address with nothing listening, for "the proxy is down".
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn unused_local_address() -> SocketAddr {
+    let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
 }
