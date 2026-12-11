@@ -77,6 +77,22 @@ var HASHRATE_WINDOW_INTERVALS = 100;
 // p2poolv2_lib/src/sim_overrides.rs; sim builds may override it there.
 var TARGET_SHARE_INTERVAL_SECONDS = 10;
 
+// Hashrate in hashes per second implied by a share difficulty: the work of
+// one share at that difficulty, mined once per target share interval.
+function hashrateFromBits(bits) {
+    return Number(workFromBits(bits)) / TARGET_SHARE_INTERVAL_SECONDS;
+}
+
+// Difficulty with the hashrate it implies, e.g. "50.0K (50.0 TH/s)".
+function difficultyWithHashrate(bits) {
+    return (
+        difficultyFromBits(bits) +
+        " (" +
+        formatHashrate(hashrateFromBits(bits)) +
+        ")"
+    );
+}
+
 // Block explorer base URLs keyed by the bitcoind chain name reported by
 // /found_blocks. Chains without a public explorer are left out.
 var EXPLORER_BASE_URLS = {
@@ -284,17 +300,6 @@ function dashboard() {
                 }
             }
             return Number(totalWork) / elapsedSeconds;
-        },
-
-        // Sharechain hashrate in hashes per second implied by the latest
-        // share's difficulty: the work of one share at that difficulty,
-        // mined once per target share interval. Returns null when there
-        // are no shares.
-        get tipDifficultyHashrate() {
-            var window = this.hashrateWindowShares;
-            if (window.length === 0) return null;
-            var work = workFromBits(window[0].bits);
-            return Number(work) / TARGET_SHARE_INTERVAL_SECONDS;
         },
 
         get totalSharesPages() {

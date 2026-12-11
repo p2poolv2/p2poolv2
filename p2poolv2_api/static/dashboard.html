@@ -182,7 +182,7 @@
                     <tr>
                       <th scope="row">Chain Tip Difficulty</th>
                       <td
-                        x-text="tipDifficultyHashrate != null ? difficultyFromBits(hashrateWindowShares[0].bits) + ' (' + formatHashrate(tipDifficultyHashrate) + ')' : 'N/A'"
+                        x-text="hashrateWindowShares.length > 0 ? difficultyWithHashrate(hashrateWindowShares[0].bits) : 'N/A'"
                       ></td>
                     </tr>
                     <tr>
@@ -265,7 +265,7 @@
                           ></code>
                         </td>
                         <td
-                          x-text="row.share.bits ? difficultyFromBits(row.share.bits) : ''"
+                          x-text="row.share.bits ? difficultyWithHashrate(row.share.bits) : ''"
                         ></td>
                         <td x-text="formatTimestamp(row.share.timestamp)"></td>
                         <td
