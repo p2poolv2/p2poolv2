@@ -40,6 +40,13 @@ jobs:
       matrix:
         os: [ubuntu-26.04, ubuntu-26.04-arm]
     runs-on: ${{ matrix.os }}
+    env:
+      # Line tables keep file:line in panic backtraces but drop the rest
+      # of the debug info. Smaller test binaries link faster and start
+      # faster; nextest starts one process per test, and on macOS that
+      # startup cost grows with binary size. The test profile inherits
+      # from dev, so this covers both.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -58,7 +65,11 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace
 
+      # Skipped on macOS: it reruns the lib tests with the sim feature,
+      # which adds nothing platform specific and costs about 3 minutes
+      # of per-test process startup there.
       - name: Run sim-feature tests
+        if: runner.os != 'macOS'
         run: cargo nextest run -p p2poolv2_lib -p p2poolv2_tests --features sim
 
       - name: Run wallet-feature tests
