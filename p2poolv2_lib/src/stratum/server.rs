@@ -943,7 +943,9 @@ mod stratum_server_tests {
     use crate::stratum::server;
     use crate::stratum::work::tracker::start_tracker_actor;
     use crate::test_utils::make_test_share_address;
-    use crate::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
+    use crate::test_utils::{
+        TestShareBlockBuilder, free_dual_stack_port, setup_test_chain_store_handle,
+    };
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoindrpc::test_utils::setup_mock_bitcoin_rpc;
     use p2poolv2_config::DEFAULT_VERSION_MASK;
@@ -1034,8 +1036,8 @@ mod stratum_server_tests {
 
     #[tokio::test]
     async fn test_plain_listener_accepts_dual_stack_hostname() {
-        let mut listeners = bind_plain_listener("localhost", 0).await.unwrap();
-        let port = listeners.port();
+        let port = free_dual_stack_port();
+        let mut listeners = bind_plain_listener("localhost", port).await.unwrap();
 
         let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
             .await
@@ -1060,8 +1062,8 @@ mod stratum_server_tests {
 
     #[tokio::test]
     async fn test_tls_listener_accepts_dual_stack_hostname() {
-        let mut listeners = bind_tls_listener("localhost", 0).await.unwrap();
-        let port = listeners.port();
+        let port = free_dual_stack_port();
+        let mut listeners = bind_tls_listener("localhost", port).await.unwrap();
 
         let ipv6_client = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
             .await

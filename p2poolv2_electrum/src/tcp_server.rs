@@ -238,7 +238,7 @@ mod tests {
     use crate::test_utils::{TestClient, build_current_test_chain, start_test_server, test_config};
     use crate::tip::read_tip;
     use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
-    use p2poolv2_lib::test_utils::setup_test_chain_store_handle;
+    use p2poolv2_lib::test_utils::{free_dual_stack_port, setup_test_chain_store_handle};
     use serde_json::json;
     use std::net::TcpListener as StdTcpListener;
     use tokio::time::timeout;
@@ -286,6 +286,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let mut config = test_config();
         config.hostname = "localhost".to_string();
+        config.port = free_dual_stack_port();
         let (ready_tx, ready_rx) = oneshot::channel();
         let server_shutdown = shutdown.clone();
         let (chain_store_handle, _store_dir) = setup_test_chain_store_handle(false).await;
