@@ -583,6 +583,7 @@ pub(crate) fn build_notify_from_prepared(
 mod tests {
     use super::*;
     use crate::stratum::work::block_template::BlockTemplate;
+    use crate::stratum::work::coinbase::extract_outputs_from_coinbase2;
     use crate::stratum::work::tracker::{JobId, start_tracker_actor};
     use crate::test_utils::make_test_share_address;
     use crate::test_utils::make_test_share_program;
@@ -930,6 +931,31 @@ mod tests {
         assert_eq!(coinbase2, test_coinbase2);
         // clean_jobs should be true
         assert!(params[8].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_notify_without_witness_or_share_commitment_keeps_only_payout() {
+        let mut template = test_template();
+        template.transactions.clear();
+        template.default_witness_commitment = None;
+        let payout = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(template.coinbasevalue),
+            script_pubkey: test_address().script_pubkey(),
+        };
+        let locktime = hex::encode((template.height - 1).to_le_bytes());
+        let prepared = test_notify_params_builder(Arc::new(template), false)
+            .include_share_commitment(false)
+            .build()
+            .unwrap();
+        let tracker = start_tracker_actor();
+
+        let notify = build_notify_from_prepared(&prepared, None, None, &tracker).unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&notify).unwrap();
+        let coinbase2 = parsed["params"][3].as_str().unwrap();
+        let outputs = extract_outputs_from_coinbase2(coinbase2, b"test_pool".len()).unwrap();
+        assert_eq!(outputs, vec![payout]);
+        assert!(coinbase2.ends_with(&locktime));
     }
 
     #[tokio::test]
