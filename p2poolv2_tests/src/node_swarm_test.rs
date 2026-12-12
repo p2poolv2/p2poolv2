@@ -12,6 +12,7 @@ use p2poolv2_lib::store::writer::{StoreHandle, StoreWriter, write_channel};
 use p2poolv2_lib::stratum::emission::Emission;
 use p2poolv2_lib::stratum::work::notify::NotifyCmd;
 use p2poolv2_lib::{node::actor::NodeHandle, shares::share_block::ShareBlock};
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use std::time::Duration;
@@ -688,4 +689,47 @@ async fn test_node_handle_new_returns_error_for_invalid_listen_address() {
             .to_string()
             .contains("Invalid listen address not-a-multiaddr")
     );
+}
+
+#[test_log::test(tokio::test)]
+async fn test_clearnet_node_blocks_ip_through_its_handle() {
+    let config =
+        common::default_test_config().with_listen_address("/ip4/127.0.0.1/tcp/0".to_string());
+    let temp_dir = tempdir().unwrap();
+    let store = Arc::new(Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx, write_rx) = write_channel();
+    let store_writer = StoreWriter::new(store.clone(), write_rx);
+    task::spawn_blocking(move || store_writer.run());
+    let store_handle = StoreHandle::new(store, write_tx);
+    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network());
+    chain_store_handle
+        .init_or_setup_genesis(ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap())
+        .await
+        .unwrap();
+    let (_shares_tx, shares_rx) = mpsc::channel::<Emission>(10);
+    let stats_dir = tempdir().unwrap();
+    let metrics = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+        .await
+        .unwrap();
+    let (notify_tx, _notify_rx) = mpsc::channel::<NotifyCmd>(10);
+    let (node_handle, _stop_rx) = NodeHandle::new(
+        config,
+        chain_store_handle,
+        shares_rx,
+        metrics,
+        create_monitoring_event_channel(),
+        notify_tx,
+        Arc::new(RwLock::new(PplnsWindow::new(Network::Signet))),
+    )
+    .await
+    .expect("Failed to create node");
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+
+    node_handle.block_ip(ip).await.unwrap();
+
+    assert_eq!(node_handle.get_blocked_ips().await.unwrap(), vec![ip]);
+    node_handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown node");
 }
