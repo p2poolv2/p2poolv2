@@ -6,7 +6,7 @@ use super::block_template::BlockTemplate;
 use super::error::WorkError;
 use crate::accounting::OutputPair;
 use crate::accounting::payout::payout_distribution::PayoutDistribution;
-use crate::config::StratumConfig;
+use crate::config::{PoolMode, StratumConfig};
 use crate::pool_difficulty;
 #[cfg(test)]
 #[mockall_double::double]
@@ -104,6 +104,7 @@ fn build_prepared_notify(
     .donation(context.config.donation)
     .fee_address(context.config.fee_address().cloned())
     .fee(context.config.fee)
+    .include_share_commitment(context.config.mode == PoolMode::P2poolv2)
     .build()
 }
 
@@ -546,6 +547,79 @@ mod tests {
         let stored_commitment = details.share_commitment.unwrap();
         assert_eq!(stored_commitment.miner_bitcoin_address, btcaddress);
         assert_eq!(stored_commitment.prev_share_blockhash, genesis.block_hash());
+    }
+
+    #[tokio::test]
+    async fn test_hydrapool_prepared_notify_omits_share_commitment_outputs() {
+        let data = include_str!(
+            "../../../../p2poolv2_tests/test_data/gbt/regtest/ckpool/one-txn/gbt.json"
+        );
+        let template: BlockTemplate =
+            serde_json::from_str(data).expect("Failed to parse BlockTemplate");
+        let witness_script = ScriptBuf::from(
+            hex::decode(template.default_witness_commitment.as_ref().unwrap()).unwrap(),
+        );
+
+        let mut chain_store_handle = ChainStoreHandle::default();
+        let genesis = genesis_for_tests();
+        let genesis_hash = genesis.block_hash();
+        chain_store_handle
+            .expect_get_mining_base_and_uncles()
+            .returning(move || Ok((genesis_hash, vec![])));
+        chain_store_handle
+            .expect_get_share_height_and_time()
+            .returning(|_| Ok((0, genesis_for_tests().header.time)));
+
+        let mut stratum_config = StratumConfig::new_for_test_default();
+        stratum_config.mode = PoolMode::Hydrapool;
+        let stratum_config = stratum_config.parse().unwrap();
+        let pool_difficulty =
+            pool_difficulty::PoolDifficulty::new(genesis.header.bits, genesis.header.time, 0);
+        let payout_output = OutputPair {
+            address: "bcrt1qe2qaq0e8qlp425pxytrakala7725dynwhknufr"
+                .parse::<bitcoin::Address<_>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::from_sat(template.coinbasevalue),
+        };
+        let distribution = vec![payout_output.clone()];
+        let mut mock_payout = MockPayoutDistribution::default();
+        mock_payout
+            .expect_get_output_distribution()
+            .return_once(move |_, _, _, _, _| Ok(distribution));
+        let pool_signature = b"test_pool";
+        let mut context = NotifyContext {
+            chain_store_handle,
+            config: stratum_config,
+            pool_signature: pool_signature.to_vec(),
+            pool_difficulty,
+            payout: Box::new(mock_payout),
+        };
+
+        let prepared = build_prepared_notify(&Arc::new(template), false, &mut context)
+            .expect("prepared notify should build");
+        let tracker_handle = start_tracker_actor();
+        let notify_json = build_notify_from_prepared(&prepared, None, None, &tracker_handle)
+            .expect("Hydrapool notify should build");
+        let notify: Notify = serde_json::from_str(&notify_json).expect("Invalid notify JSON");
+        let outputs =
+            extract_outputs_from_coinbase2(&notify.params.coinbase2, pool_signature.len()).unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(
+            outputs[0],
+            TxOut {
+                value: payout_output.amount,
+                script_pubkey: payout_output.address.script_pubkey(),
+            }
+        );
+        assert_eq!(
+            outputs[1],
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: witness_script,
+            }
+        );
     }
 
     /// Build notify via prepared path, parse coinbase2, and verify extracted outputs match.

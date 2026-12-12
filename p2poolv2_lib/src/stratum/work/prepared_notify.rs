@@ -99,6 +99,7 @@ fn split_coinbase2(
 /// Only the nsecs push and the 32 commitment bytes differ between miners, and
 /// both are fixed size, so the padding that block-aligns the prefix is the same
 /// for every miner on a template.
+/// Hydrapool omits both the padding and the share commitment output.
 ///
 /// The JSON template has fixed-size placeholders for job_id and the full coinbase2.
 /// The commitment encoding is split into a prefix (fields before time) and a
@@ -113,6 +114,8 @@ pub struct PreparedNotifyParams {
     coinbase2_offset: usize,
     /// Length of the coinbase2 placeholder in json_template
     coinbase2_placeholder_len: usize,
+    /// Whether coinbase2 has a slot for the miner's share commitment hash.
+    include_share_commitment: bool,
     /// Pre-serialized commitment fields before time:
     /// prev_share_blockhash + uncles + bits
     commitment_prefix: Vec<u8>,
@@ -243,6 +246,7 @@ pub(crate) struct PreparedNotifyParamsBuilder {
     donation: Option<u16>,
     fee_address: Option<Address>,
     fee: Option<u16>,
+    include_share_commitment: bool,
 }
 
 impl PreparedNotifyParamsBuilder {
@@ -265,6 +269,7 @@ impl PreparedNotifyParamsBuilder {
             donation: None,
             fee_address: None,
             fee: None,
+            include_share_commitment: true,
         }
     }
 
@@ -303,6 +308,11 @@ impl PreparedNotifyParamsBuilder {
         self
     }
 
+    pub fn include_share_commitment(mut self, include: bool) -> Self {
+        self.include_share_commitment = include;
+        self
+    }
+
     /// Build the PreparedNotifyParams by constructing the coinbase transaction
     /// with a dummy commitment hash, splitting it, and constructing the
     /// pre-serialized JSON template.
@@ -310,6 +320,7 @@ impl PreparedNotifyParamsBuilder {
     /// coinbase1 is static (same for all miners). coinbase2 is split around its
     /// two per-miner parts -- the nsecs push at the front and the commitment
     /// hash bytes before the locktime -- into a static middle and locktime.
+    /// For Hydrapool only the nsecs push varies between miners.
     ///
     /// Returns an error when the template does not leave enough block weight
     /// for the coinbase, since a block found on it would be rejected. The
@@ -331,7 +342,9 @@ impl PreparedNotifyParamsBuilder {
         // After split_coinbase, coinbase1 is fully static, coinbase2 starts
         // with [nsecs_push][pool_sig_push]... and ends with
         // [commitment_hash][locktime].
-        let dummy_commitment_hash = hashes::sha256::Hash::from_byte_array([0xab_u8; 32]);
+        let dummy_commitment_hash = self
+            .include_share_commitment
+            .then_some(hashes::sha256::Hash::from_byte_array([0xab_u8; 32]));
 
         let coinbase = build_bitcoin_coinbase_transaction(
             Version::TWO,
@@ -340,7 +353,7 @@ impl PreparedNotifyParamsBuilder {
             coinbaseaux,
             witness_commitment.as_ref(),
             &self.pool_signature,
-            Some(dummy_commitment_hash),
+            dummy_commitment_hash,
             0u64,
             None,
         )?;
@@ -351,10 +364,10 @@ impl PreparedNotifyParamsBuilder {
 
         let (coinbase1, coinbase2_full) = split_coinbase(&coinbase)?;
 
-        let (coinbase2_middle, coinbase2_locktime) = split_coinbase2(
-            &coinbase2_full,
-            Some(&hex::encode(dummy_commitment_hash.as_byte_array())),
-        )?;
+        let dummy_commitment_hex =
+            dummy_commitment_hash.map(|hash| hex::encode(hash.as_byte_array()));
+        let (coinbase2_middle, coinbase2_locktime) =
+            split_coinbase2(&coinbase2_full, dummy_commitment_hex.as_deref())?;
 
         // Pre-compute merkle branches
         let merkle_branches_raw = build_merkle_branches_for_template(&self.template);
@@ -402,6 +415,7 @@ impl PreparedNotifyParamsBuilder {
             job_id_offset,
             coinbase2_offset,
             coinbase2_placeholder_len,
+            include_share_commitment: self.include_share_commitment,
             commitment_prefix,
             commitment_suffix,
             prev_share_blockhash: self.prev_share_blockhash,
@@ -460,7 +474,7 @@ fn build_per_miner_coinbase2(
     let mut coinbase2 = String::with_capacity(
         NSECS_PUSH_HEX_LENGTH
             + coinbase2_middle.len()
-            + COMMITMENT_HASH_HEX_LENGTH
+            + commitment_hash_hex.len()
             + coinbase2_locktime.len(),
     );
     coinbase2.push_str("08");
@@ -478,6 +492,8 @@ fn build_per_miner_coinbase2(
 /// When either address is None (solo or Hydrapool mode), a commitment hash is
 /// still computed from whatever is available, but no `ShareCommitment` is built:
 /// a share needs both a bitcoin payout identity and a share chain owner.
+/// This applies to jobs with a commitment slot. Hydrapool jobs skip both
+/// the digest and the stored commitment regardless of the supplied addresses.
 pub(crate) fn build_notify_from_prepared(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
@@ -490,8 +506,12 @@ pub(crate) fn build_notify_from_prepared(
 
     // Build ShareCommitment only when both addresses are available: the share
     // chain coinbase needs an owner and the bitcoin coinbase needs a payee.
-    let share_commitment = match (miner_bitcoin_address, miner_address) {
-        (Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
+    let share_commitment = match (
+        prepared.include_share_commitment,
+        miner_bitcoin_address,
+        miner_address,
+    ) {
+        (true, Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
             prev_share_blockhash: prepared.prev_share_blockhash,
             uncles: prepared.uncles.clone(),
             miner_bitcoin_address: bitcoin_address.clone(),
@@ -510,13 +530,17 @@ pub(crate) fn build_notify_from_prepared(
     // The hash the miner embeds in its bitcoin coinbase must be the hash of the
     // commitment we store, so derive one from the other rather than building
     // the same digest twice.
-    let commitment_hash_hex = get_commitment_hex(
-        &prepared.commitment_prefix,
-        fresh_time,
-        &prepared.commitment_suffix,
-        miner_bitcoin_address,
-        miner_address.map(|address| address.witness_program()),
-    );
+    let commitment_hash_hex = if prepared.include_share_commitment {
+        get_commitment_hex(
+            &prepared.commitment_prefix,
+            fresh_time,
+            &prepared.commitment_suffix,
+            miner_bitcoin_address,
+            miner_address.map(|address| address.witness_program()),
+        )
+    } else {
+        String::new()
+    };
 
     // Build per-miner coinbase2
     let coinbase2 = build_per_miner_coinbase2(
