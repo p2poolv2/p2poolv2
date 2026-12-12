@@ -223,6 +223,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn duplicate_dial_peers_share_the_failure_backoff() {
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+        let mut reconnector = PeerReconnector::new(&[address.to_string(), address.to_string()]);
+        let connection = ConnectionId::new_unchecked(1);
+        reconnector.addresses_to_reconnect(&[]);
+        reconnector.record_dial_started(&address, connection);
+        reconnector.record_connection_failure(connection);
+
+        advance(PeerReconnector::check_interval()).await;
+        assert!(reconnector.addresses_to_reconnect(&[]).is_empty());
+        advance(PeerReconnector::check_interval()).await;
+        assert_eq!(reconnector.addresses_to_reconnect(&[]), vec![address]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn skips_connected_addresses() {
         let mut reconnector = PeerReconnector::new(&["/ip4/127.0.0.1/tcp/6884".to_string()]);
 
