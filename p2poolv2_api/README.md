@@ -84,7 +84,7 @@ Returns confirmed shares and their uncles blockhashes for a height range.
 | Parameter | Type     | Default    | Description                                       |
 |-----------|----------|------------|---------------------------------------------------|
 | `to`      | `number` | chain tip  | Height to query up to (inclusive)                  |
-| `num`     | `number` | 10         | Number of shares going back from `to` (max 100)   |
+| `num`     | `number` | 10         | Number of shares going back from `to` (max 101)   |
 
 **Response fields:**
 
@@ -178,7 +178,7 @@ transactions.
 | Parameter                  | Type      | Default    | Description                                           |
 |----------------------------|-----------|------------|-------------------------------------------------------|
 | `to`                       | `number`  | chain tip  | Height to query up to (inclusive)                      |
-| `num`                      | `number`  | 10         | Number of headers going back from `to` (max 100)      |
+| `num`                      | `number`  | 10         | Number of headers going back from `to` (max 101)      |
 | `share_block_transactions` | `boolean` | false      | Include share block transactions in the response       |
 
 **Response fields:**
