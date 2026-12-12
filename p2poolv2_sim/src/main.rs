@@ -50,7 +50,7 @@ async fn main() -> ExitCode {
     let sim_node_config = match SimNodeConfig::load(&args.config) {
         Ok(config) => config,
         Err(err) => {
-            error!("Failed to load config: {err}");
+            eprintln!("Failed to load config: {err}");
             return ExitCode::FAILURE;
         }
     };
