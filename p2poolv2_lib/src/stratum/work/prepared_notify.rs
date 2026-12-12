@@ -933,6 +933,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_job_without_commitment_keeps_miner_coinbase_in_tracker() {
+        let tracker = start_tracker_actor();
+        let prepared = test_notify_params_builder(Arc::new(test_template()), false)
+            .include_share_commitment(false)
+            .build()
+            .unwrap();
+
+        let notify = build_notify_from_prepared(
+            &prepared,
+            Some(&test_address()),
+            Some(&make_test_share_address(1, Network::Signet)),
+            &tracker,
+        )
+        .unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&notify).unwrap();
+        let params = &parsed["params"];
+        let job_id = JobId(u64::from_str_radix(params[0].as_str().unwrap(), 16).unwrap());
+        let job = tracker.get_job(job_id).unwrap();
+        assert!(job.share_commitment.is_none());
+        assert_eq!(job.coinbase1, params[2].as_str().unwrap());
+        assert_eq!(job.coinbase2, params[3].as_str().unwrap());
+        assert_eq!(
+            &job.coinbase2[2..NSECS_PUSH_HEX_LENGTH],
+            hex::encode(job.coinbase_nsecs.to_le_bytes())
+        );
+    }
+
+    #[tokio::test]
     async fn test_build_notify_from_prepared_with_none_address() {
         let template = Arc::new(test_template());
         let tracker_handle = start_tracker_actor();
