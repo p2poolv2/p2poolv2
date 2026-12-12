@@ -10,6 +10,7 @@
 /// reconnector's own dial moves the backoff: a failure doubles the delay
 /// (capped at RECONNECT_MAX_DELAY_SECS) and a success resets it. Dials of the
 /// same address made by Kademlia or DNS seeds do not count.
+use std::collections::HashSet;
 use std::time::Duration;
 
 use libp2p::Multiaddr;
@@ -82,7 +83,9 @@ pub struct PeerReconnector {
 impl PeerReconnector {
     /// Create a reconnector from the configured dial_peer address strings.
     /// Invalid multiaddrs are logged and skipped.
+    /// Keep only the first occurrence of each parsed address.
     pub fn new(dial_peers: &[String]) -> Self {
+        let mut seen = HashSet::with_capacity(dial_peers.len());
         let peers = dial_peers
             .iter()
             .filter_map(|addr_str| match addr_str.parse::<Multiaddr>() {
@@ -96,6 +99,7 @@ impl PeerReconnector {
                     None
                 }
             })
+            .filter(|peer| seen.insert(peer.address.clone()))
             .collect();
         Self { peers }
     }
@@ -194,6 +198,16 @@ mod tests {
         assert!(reconnector.has_peers());
         let addresses = reconnector.addresses_to_reconnect(&[]);
         assert_eq!(addresses.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_dial_peers_keep_first_seen_order() {
+        let first: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+        let other: Multiaddr = "/ip4/127.0.0.1/tcp/6885".parse().unwrap();
+        let mut reconnector =
+            PeerReconnector::new(&[first.to_string(), other.to_string(), first.to_string()]);
+
+        assert_eq!(reconnector.addresses_to_reconnect(&[]), vec![first, other]);
     }
 
     #[tokio::test(start_paused = true)]
