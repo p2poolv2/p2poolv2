@@ -55,36 +55,39 @@ const LOCKTIME_HEX_LENGTH: usize = HEX_PER_BYTE * LOCKTIME_LENGTH;
 /// locktime. A coinbase built any other way would place each miner's
 /// commitment in the wrong bytes, and every share would then fail validation
 /// with nothing pointing back here.
+///
+/// With no dummy commitment, the entire output section stays in the middle.
 fn split_coinbase2(
     coinbase2: &str,
-    dummy_commitment_hex: &str,
+    dummy_commitment_hex: Option<&str>,
 ) -> Result<(String, String), WorkError> {
-    let minimum_length = NSECS_PUSH_HEX_LENGTH
-        + COMMITMENT_SCRIPT_OPCODES_HEX.len()
-        + COMMITMENT_HASH_HEX_LENGTH
-        + LOCKTIME_HEX_LENGTH;
+    let minimum_length = NSECS_PUSH_HEX_LENGTH + LOCKTIME_HEX_LENGTH;
     if coinbase2.len() < minimum_length {
         return Err(WorkError {
             message: format!("coinbase2 of {} hex chars is too short", coinbase2.len()),
         });
     }
-    let locktime_start = coinbase2.len() - LOCKTIME_HEX_LENGTH;
-    let commitment_start = locktime_start - COMMITMENT_HASH_HEX_LENGTH;
-    let opcodes_start = commitment_start - COMMITMENT_SCRIPT_OPCODES_HEX.len();
-
-    let has_expected_layout = coinbase2.starts_with(NSECS_PUSH_OPCODE_HEX)
-        && &coinbase2[opcodes_start..commitment_start] == COMMITMENT_SCRIPT_OPCODES_HEX
-        && &coinbase2[commitment_start..locktime_start] == dummy_commitment_hex;
-    if !has_expected_layout {
+    if !coinbase2.starts_with(NSECS_PUSH_OPCODE_HEX) {
         return Err(WorkError {
-            message: "coinbase2 does not start with the nsecs push and end with the commitment output and locktime".to_string(),
+            message: "coinbase2 does not start with the nsecs push".to_string(),
         });
     }
 
-    Ok((
-        coinbase2[NSECS_PUSH_HEX_LENGTH..commitment_start].to_string(),
-        coinbase2[locktime_start..].to_string(),
-    ))
+    let (body, locktime) = coinbase2.split_at(coinbase2.len() - LOCKTIME_HEX_LENGTH);
+    let outputs = &body[NSECS_PUSH_HEX_LENGTH..];
+    let middle = match dummy_commitment_hex {
+        Some(hash) => outputs
+            .strip_suffix(hash)
+            .filter(|prefix| {
+                hash.len() == COMMITMENT_HASH_HEX_LENGTH
+                    && prefix.ends_with(COMMITMENT_SCRIPT_OPCODES_HEX)
+            })
+            .ok_or_else(|| WorkError {
+                message: "coinbase2 is missing the expected commitment before locktime".to_string(),
+            })?,
+        None => outputs,
+    };
+    Ok((middle.to_string(), locktime.to_string()))
 }
 
 /// Pre-serialized notify message with placeholders for per-miner fields.
@@ -350,7 +353,7 @@ impl PreparedNotifyParamsBuilder {
 
         let (coinbase2_middle, coinbase2_locktime) = split_coinbase2(
             &coinbase2_full,
-            &hex::encode(dummy_commitment_hash.as_byte_array()),
+            Some(&hex::encode(dummy_commitment_hash.as_byte_array())),
         )?;
 
         // Pre-compute merkle branches
@@ -973,7 +976,7 @@ mod tests {
         let (_coinbase1, coinbase2) = split_coinbase(&coinbase).unwrap();
         let dummy_commitment_hex = hex::encode(dummy_commitment_hash.as_byte_array());
 
-        let (middle, locktime) = split_coinbase2(&coinbase2, &dummy_commitment_hex).unwrap();
+        let (middle, locktime) = split_coinbase2(&coinbase2, Some(&dummy_commitment_hex)).unwrap();
 
         assert_eq!(
             format!(
@@ -1007,9 +1010,19 @@ mod tests {
         .unwrap();
         let (_coinbase1, coinbase2) = split_coinbase(&coinbase).unwrap();
 
-        let result = split_coinbase2(&coinbase2, &hex::encode([0xab_u8; 32]));
+        let result = split_coinbase2(&coinbase2, Some(&hex::encode([0xab_u8; 32])));
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_split_coinbase2_preserves_outputs_without_a_commitment() {
+        let coinbase2 = "080000000000000000ffffffff010100000000000000015163000000";
+
+        let (middle, locktime) = split_coinbase2(coinbase2, None).unwrap();
+
+        assert_eq!(middle, "ffffffff0101000000000000000151");
+        assert_eq!(locktime, "63000000");
     }
 
     #[test]
@@ -1017,14 +1030,14 @@ mod tests {
         let hash = hex::encode([0xab_u8; 32]);
         let coinbase2 = format!("0700000000000000006a20{hash}00000000");
 
-        let error = split_coinbase2(&coinbase2, &hash).unwrap_err();
+        let error = split_coinbase2(&coinbase2, Some(&hash)).unwrap_err();
 
         assert!(error.message.contains("nsecs push"));
     }
 
     #[test]
     fn test_split_coinbase2_rejects_short_coinbase2() {
-        let result = split_coinbase2("08", &hex::encode([0xab_u8; 32]));
+        let result = split_coinbase2("08", Some(&hex::encode([0xab_u8; 32])));
         assert!(result.unwrap_err().message.contains("too short"));
     }
 }
