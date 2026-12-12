@@ -170,9 +170,10 @@ impl From<crate::shares::validation::ValidationError> for HeaderSyncError {
 ///
 /// Phase 2 -- Organise:
 ///   - Before organising each header, validate its uncles (count, duplicates,
-///     positions, reuse by an ancestor). Organising credits uncle work to chain
-///     work, so this cannot wait for the body. Earlier headers in the batch are
-///     already organised, so the check sees them.
+///     positions, reuse by an ancestor). Organising may make a header a
+///     candidate, and one that breaks the uncle rules must not become one, so
+///     this cannot wait for the body. Earlier headers in the batch are already
+///     organised, so the check sees them.
 ///   - Store validated headers via organise_header (persists metadata for later
 ///     validate_with_pool_difficulty in validate_share_block)
 ///   - If any header changed the candidate chain, raise the candidate changed
@@ -1064,9 +1065,9 @@ mod tests {
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
     }
 
-    /// Organising a header credits its uncles' work to chain work, so a header
-    /// whose uncles break a consensus rule must be rejected before it is
-    /// organised, not only once its body is validated.
+    /// Organising a header may make it a candidate, so a header whose uncles
+    /// break a consensus rule must be rejected before it is organised, not
+    /// only once its body is validated.
     #[tokio::test]
     async fn test_handle_share_headers_rejects_invalid_uncles_before_organising() {
         let peer_id = libp2p::PeerId::random();
