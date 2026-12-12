@@ -17,6 +17,7 @@ use crate::node::organise_worker::CandidateChangedSignal;
 use crate::node::p2p_message_handlers::handle_response;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
+use crate::node::request_response_handler::tx_fetch::TxFetchHandle;
 use crate::node::validation_worker::ValidationSender;
 #[cfg(test)]
 #[mockall_double::double]
@@ -70,6 +71,7 @@ pub struct ResponseWorker {
     chain_store_handle: ChainStoreHandle,
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     block_fetcher_handle: BlockFetcherHandle,
+    tx_fetch_handle: TxFetchHandle,
     validation_tx: ValidationSender,
     candidate_changed_signal: CandidateChangedSignal,
     block_receiver_handle: BlockReceiverHandle,
@@ -83,6 +85,7 @@ impl ResponseWorker {
         chain_store_handle: ChainStoreHandle,
         swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
         block_fetcher_handle: BlockFetcherHandle,
+        tx_fetch_handle: TxFetchHandle,
         validation_tx: ValidationSender,
         candidate_changed_signal: CandidateChangedSignal,
         block_receiver_handle: BlockReceiverHandle,
@@ -93,6 +96,7 @@ impl ResponseWorker {
             chain_store_handle,
             swarm_tx,
             block_fetcher_handle,
+            tx_fetch_handle,
             validation_tx,
             candidate_changed_signal,
             block_receiver_handle,
@@ -113,6 +117,7 @@ impl ResponseWorker {
                 self.candidate_changed_signal.clone(),
                 self.block_receiver_handle.clone(),
                 self.share_validator.clone(),
+                self.tx_fetch_handle.clone(),
             )
             .await
             {

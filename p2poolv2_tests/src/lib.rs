@@ -17,6 +17,8 @@ mod pruned_serving_test;
 #[cfg(all(test, feature = "sim"))]
 mod stale_share_test;
 #[cfg(test)]
+mod share_transaction_fetch_test;
+#[cfg(test)]
 mod stratum_server_test;
 #[cfg(all(test, feature = "sim"))]
 mod sync_scenarios_test;
