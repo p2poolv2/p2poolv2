@@ -1013,6 +1013,16 @@ mod tests {
     }
 
     #[test]
+    fn test_split_coinbase2_rejects_wrong_nsecs_opcode() {
+        let hash = hex::encode([0xab_u8; 32]);
+        let coinbase2 = format!("0700000000000000006a20{hash}00000000");
+
+        let error = split_coinbase2(&coinbase2, &hash).unwrap_err();
+
+        assert!(error.message.contains("nsecs push"));
+    }
+
+    #[test]
     fn test_split_coinbase2_rejects_short_coinbase2() {
         let result = split_coinbase2("08", &hex::encode([0xab_u8; 32]));
         assert!(result.unwrap_err().message.contains("too short"));
