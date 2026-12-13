@@ -29,4 +29,6 @@ async fn offline_info_reports_the_confirmed_chain() {
     assert_eq!(info["chain_tip_height"], 1);
     let tip = blocks[1].block_hash().to_string();
     assert_eq!(info["chain_tip_blockhash"], tip);
+    let genesis = blocks[0].block_hash().to_string();
+    assert_eq!(info["genesis_blockhash"], genesis);
 }

@@ -26,9 +26,8 @@ pub fn open_store(db_path: &str) -> Result<Store, Box<dyn Error>> {
 }
 
 /// Query chain info directly from the store.
+/// A reopened store has the genesis hash in the confirmed index at height zero.
 pub fn info(store: &Store) -> Result<(), Box<dyn Error>> {
-    let genesis_blockhash = store.get_genesis_blockhash().map(|h| h.to_string());
-
     let chain_tip_height = match store.get_top_confirmed_height() {
         Ok(height) => Some(height),
         Err(StoreError::NotFound(_)) => None,
@@ -45,6 +44,8 @@ pub fn info(store: &Store) -> Result<(), Box<dyn Error>> {
         Ok(work) => format!("{work:#x}"),
         Err(error) => return Err(format!("Failed to get total work: {error}").into()),
     };
+
+    let genesis_blockhash = store.get_confirmed_at_height(0)?.to_string();
 
     let top_candidate_height = match store.get_top_candidate_height() {
         Ok(height) => Some(height),
