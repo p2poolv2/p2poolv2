@@ -749,4 +749,15 @@ mod tests {
             r#"{"id":42,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"00000fff"}]}"#
         );
     }
+
+    #[test]
+    fn test_parse_configure_with_numeric_min_bit_count() {
+        let json = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":2}]}"#;
+        let request: Request = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            request,
+            Request::MiningConfigureRequest(configure)
+                if configure.params.1.version_rolling_min_bit_count == Some(2)
+        ));
+    }
 }
