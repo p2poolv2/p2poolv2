@@ -416,7 +416,8 @@ impl BitcoindRpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::CompactTarget;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::{CompactTarget, Network};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
@@ -758,6 +759,24 @@ mod tests {
 
         let result = client.submit_block(&block).await.unwrap();
         assert_eq!(result, "null"); // Successful submission returns null
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_missing_result() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert!(matches!(error, BitcoindRpcError::ParseError { .. }));
     }
 
     #[tokio::test]
