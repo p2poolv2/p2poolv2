@@ -671,6 +671,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_peers_endpoint_returns_round_trip_times_in_milliseconds() {
+        let (node_handle, _) = NodeHandle::new_for_test_with_peer_count(2);
+        let (state, _temp_dir) = build_test_state(node_handle).await;
+
+        let response = peers(State(state)).await.unwrap();
+        let response_json = serde_json::to_value(response.0).unwrap();
+
+        assert_eq!(
+            response_json[0]["latest_round_trip_time_milliseconds"],
+            serde_json::json!(24)
+        );
+        assert_eq!(
+            response_json[0]["smoothed_round_trip_time_milliseconds"],
+            serde_json::json!(16)
+        );
+        assert_eq!(
+            response_json[1]["latest_round_trip_time_milliseconds"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            response_json[1]["smoothed_round_trip_time_milliseconds"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[tokio::test]
     async fn test_metrics_endpoint_exposes_coinbase_split() {
         let tracker_handle = start_tracker_actor();
 
