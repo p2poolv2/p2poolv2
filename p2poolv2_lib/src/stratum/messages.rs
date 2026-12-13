@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::vec;
 
 use crate::stratum::error::StratumErrorCode;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeserializeError;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 /// JSON-RPC ID can be a number, string, or null.
@@ -151,9 +152,37 @@ pub struct MiningConfigureParams<'a> {
 
     #[serde(
         rename = "version-rolling.min-bit-count",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_min_bit_count"
     )]
     pub version_rolling_min_bit_count: Option<u32>,
+}
+
+/// The two forms of `version-rolling.min-bit-count` that miners send.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MinBitCount {
+    Number(u32),
+    Hex(String),
+}
+
+/// Reads `version-rolling.min-bit-count` as a number, as BIP310 defines it,
+/// or, for compatibility, as a string. Proto rigs send a string such as
+/// "00000010". The string is read as hex, like `version-rolling.mask`.
+fn deserialize_min_bit_count<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let count = Option::<MinBitCount>::deserialize(deserializer)?;
+    count
+        .map(|value| match value {
+            MinBitCount::Number(count) => Ok(count),
+            MinBitCount::Hex(hex) => {
+                u32::from_str_radix(&hex, 16).map_err(DeserializeError::custom)
+            }
+        })
+        .transpose()
 }
 
 /// Response represents a Stratum response message from the server to the client
@@ -766,5 +795,16 @@ mod tests {
         let json = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":"sixteen"}]}"#;
         let result = serde_json::from_str::<Request>(json);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_configure_with_hex_string_min_bit_count() {
+        let json = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":"00000010"}]}"#;
+        let request: Request = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            request,
+            Request::MiningConfigureRequest(configure)
+                if configure.params.1.version_rolling_min_bit_count == Some(16)
+        ));
     }
 }
