@@ -42,6 +42,7 @@ p2poolv2_max_pending_incoming: 10
 p2poolv2_max_pending_outgoing: 10
 p2poolv2_max_established_incoming: 100
 p2poolv2_max_established_outgoing: 100
+p2poolv2_max_established: 16
 p2poolv2_max_established_per_peer: 1
 p2poolv2_max_workbase_per_second: 10
 p2poolv2_max_userworkbase_per_second: 10

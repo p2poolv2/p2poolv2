@@ -84,6 +84,7 @@ impl P2PoolBehaviour {
             .with_max_pending_outgoing(Some(config.network.max_pending_outgoing))
             .with_max_established_incoming(Some(config.network.max_established_incoming))
             .with_max_established_outgoing(Some(config.network.max_established_outgoing))
+            .with_max_established(Some(config.network.max_established))
             .with_max_established_per_peer(Some(config.network.max_established_per_peer));
         let limits = connection_limits::Behaviour::new(limits_config);
 

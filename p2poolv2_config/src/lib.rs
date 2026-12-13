@@ -464,6 +464,10 @@ pub struct NetworkConfig {
     pub max_pending_outgoing: u32,
     pub max_established_incoming: u32,
     pub max_established_outgoing: u32,
+    /// Maximum total concurrent established P2P connections (inbound and
+    /// outbound combined).
+    #[serde(default = "default_max_established")]
+    pub max_established: u32,
     pub max_established_per_peer: u32,
     pub max_workbase_per_second: u32,
     pub max_userworkbase_per_second: u32,
@@ -493,6 +497,10 @@ fn default_dns_seed() -> bool {
     true
 }
 
+fn default_max_established() -> u32 {
+    16
+}
+
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
@@ -502,6 +510,7 @@ impl Default for NetworkConfig {
             max_pending_outgoing: 10,
             max_established_incoming: 50,
             max_established_outgoing: 50,
+            max_established: default_max_established(),
             // Two, not one: when two nodes dial each other at the same moment
             // each can keep its own outbound connection and refuse the other's
             // inbound one, so with a limit of one both connections close and
@@ -857,6 +866,11 @@ impl Config {
         self
     }
 
+    pub fn with_max_established(mut self, max_established: u32) -> Self {
+        self.network.max_established = max_established;
+        self
+    }
+
     pub fn with_max_established_per_peer(mut self, max_established_per_peer: u32) -> Self {
         self.network.max_established_per_peer = max_established_per_peer;
         self
@@ -1009,6 +1023,7 @@ mod tests {
             .with_max_pending_outgoing(10)
             .with_max_established_incoming(50)
             .with_max_established_outgoing(50)
+            .with_max_established(24)
             .with_max_established_per_peer(1)
             .with_store_path("/tmp/store".to_string())
             .with_stratum_hostname("stratum.example.com".to_string())
@@ -1064,6 +1079,7 @@ mod tests {
         assert_eq!(config.network.max_pending_outgoing, 10);
         assert_eq!(config.network.max_established_incoming, 50);
         assert_eq!(config.network.max_established_outgoing, 50);
+        assert_eq!(config.network.max_established, 24);
         assert_eq!(config.network.max_established_per_peer, 1);
         assert_eq!(config.logging.stats_dir, "./logs/stats");
 
@@ -1589,6 +1605,40 @@ mod tests {
     fn test_default_network_config() {
         let config = NetworkConfig::default();
         assert!(config.listen_address.is_empty());
+        assert_eq!(config.max_established, 16);
+    }
+
+    #[test]
+    fn max_established_defaults_to_16_when_absent_from_toml() {
+        let sample = include_str!("../../config.sample.toml")
+            .lines()
+            .filter(|line| !line.starts_with("max_established ="))
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let mut file = Builder::new().suffix(".toml").tempfile().unwrap();
+        file.write_all(sample.as_bytes()).unwrap();
+
+        let config = Config::load(file.path().to_str().unwrap()).unwrap();
+        assert_eq!(config.network.max_established, 16);
+    }
+
+    #[test]
+    fn toml_overrides_max_established() {
+        let sample = include_str!("../../config.sample.toml")
+            .replace("max_established = 16", "max_established = 32");
+        let mut file = Builder::new().suffix(".toml").tempfile().unwrap();
+        file.write_all(sample.as_bytes()).unwrap();
+
+        let config = Config::load(file.path().to_str().unwrap()).unwrap();
+        assert_eq!(config.network.max_established, 32);
+    }
+
+    #[test]
+    fn env_override_sets_max_established() {
+        with_var("P2POOL_NETWORK__MAX_ESTABLISHED", Some("24"), || {
+            let config = Config::load("../config.sample.toml").unwrap();
+            assert_eq!(config.network.max_established, 24);
+        });
     }
 
     /// A share address belongs to a network exactly when its prefix is the one

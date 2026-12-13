@@ -48,6 +48,7 @@
         p2poolv2_blocked_ips: "{{ instance.blocked_ips | default([]) }}"
         p2poolv2_max_established_incoming: "{{ instance.max_established_incoming | default(100) }}"
         p2poolv2_max_established_outgoing: "{{ instance.max_established_outgoing | default(100) }}"
+        p2poolv2_max_established: "{{ instance.max_established | default(16) }}"
         p2poolv2_max_established_per_peer: "{{ instance.max_established_per_peer | default(1) }}"
         p2poolv2_api_auth_user: "{{ instance.api_auth_user | default('') }}"
         p2poolv2_api_auth_token: "{{ instance.api_auth_token | default('') }}"

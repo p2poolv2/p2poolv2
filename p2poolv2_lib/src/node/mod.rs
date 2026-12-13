@@ -812,11 +812,15 @@ mod tests {
     use crate::node::validation_worker::create_validation_channel;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
-    use libp2p::core::Endpoint;
+    use libp2p::connection_limits::Exceeded;
     use libp2p::core::transport::timeout::TransportTimeoutError;
     use libp2p::core::transport::{DialOpts as TransportDialOpts, PortUse, Transport};
+    use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
-    use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
+    use libp2p::swarm::behaviour::ConnectionEstablished;
+    use libp2p::swarm::{
+        ConnectionError, ConnectionId, DialError, FromSwarm, NetworkBehaviour, SwarmEvent,
+    };
     use libp2p::tcp::Config as TcpConfig;
     use libp2p::tcp::tokio::Transport as TcpTransport;
     use libp2p::{Multiaddr, PeerId, TransportError};
@@ -837,6 +841,7 @@ mod tests {
             max_pending_outgoing: 10,
             max_established_incoming: 10,
             max_established_outgoing: 10,
+            max_established: 16,
             max_established_per_peer: 10,
             max_workbase_per_second: 10,
             max_userworkbase_per_second: 10,
@@ -958,6 +963,7 @@ mod tests {
                 max_pending_outgoing: 10,
                 max_established_incoming: 10,
                 max_established_outgoing: 10,
+                max_established: 16,
                 max_established_per_peer: 10,
                 max_workbase_per_second: 10,
                 max_userworkbase_per_second: 10,
@@ -1451,5 +1457,222 @@ mod tests {
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));
+    }
+
+    #[tokio::test]
+    async fn test_max_established_limits_combined_inbound_and_outbound_connections() {
+        let mut config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+        config.network.max_established = 2;
+        config.network.max_established_incoming = 10;
+        config.network.max_established_outgoing = 10;
+        config.network.max_established_per_peer = 10;
+        let mut node = build_test_node(config);
+        let limits = &mut node.swarm.behaviour_mut().limits;
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+
+        let peer_one = PeerId::random();
+        let connection_one = ConnectionId::new_unchecked(1);
+        assert!(
+            limits
+                .handle_established_outbound_connection(
+                    connection_one,
+                    peer_one,
+                    &address,
+                    Endpoint::Dialer,
+                    PortUse::Reuse,
+                )
+                .is_ok()
+        );
+        limits.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer_one,
+            connection_id: connection_one,
+            endpoint: &ConnectedPoint::Dialer {
+                address: address.clone(),
+                role_override: Endpoint::Dialer,
+                port_use: PortUse::Reuse,
+            },
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+
+        let peer_two = PeerId::random();
+        let connection_two = ConnectionId::new_unchecked(2);
+        assert!(
+            limits
+                .handle_established_inbound_connection(connection_two, peer_two, &address, &address)
+                .is_ok()
+        );
+        limits.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer_two,
+            connection_id: connection_two,
+            endpoint: &ConnectedPoint::Listener {
+                local_addr: address.clone(),
+                send_back_addr: address.clone(),
+            },
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+
+        let inbound_denied = limits
+            .handle_established_inbound_connection(
+                ConnectionId::new_unchecked(3),
+                PeerId::random(),
+                &address,
+                &address,
+            )
+            .err()
+            .expect("inbound connection beyond global limit must be denied");
+        let inbound_exceeded = inbound_denied
+            .downcast::<Exceeded>()
+            .expect("expected connection_limits::Exceeded");
+        assert_eq!(inbound_exceeded.limit(), 2);
+        assert!(
+            inbound_exceeded
+                .to_string()
+                .contains("at most 2 established connections")
+        );
+
+        let outbound_denied = limits
+            .handle_established_outbound_connection(
+                ConnectionId::new_unchecked(4),
+                PeerId::random(),
+                &address,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .err()
+            .expect("outbound connection beyond global limit must be denied");
+        let outbound_exceeded = outbound_denied
+            .downcast::<Exceeded>()
+            .expect("expected connection_limits::Exceeded");
+        assert_eq!(outbound_exceeded.limit(), 2);
+        assert!(
+            outbound_exceeded
+                .to_string()
+                .contains("at most 2 established connections")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_max_established_incoming_still_enforced_independently() {
+        let mut config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+        config.network.max_established = 10;
+        config.network.max_established_incoming = 1;
+        config.network.max_established_outgoing = 10;
+        config.network.max_established_per_peer = 10;
+        let mut node = build_test_node(config);
+        let limits = &mut node.swarm.behaviour_mut().limits;
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+
+        let peer_one = PeerId::random();
+        let connection_one = ConnectionId::new_unchecked(1);
+        assert!(
+            limits
+                .handle_established_inbound_connection(connection_one, peer_one, &address, &address)
+                .is_ok()
+        );
+        limits.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer_one,
+            connection_id: connection_one,
+            endpoint: &ConnectedPoint::Listener {
+                local_addr: address.clone(),
+                send_back_addr: address.clone(),
+            },
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+
+        let denied = limits
+            .handle_established_inbound_connection(
+                ConnectionId::new_unchecked(2),
+                PeerId::random(),
+                &address,
+                &address,
+            )
+            .err()
+            .expect("second inbound connection must be denied");
+        let exceeded = denied
+            .downcast::<Exceeded>()
+            .expect("expected connection_limits::Exceeded");
+        assert_eq!(exceeded.limit(), 1);
+        assert!(
+            exceeded
+                .to_string()
+                .contains("at most 1 established incoming connections")
+        );
+
+        assert!(
+            limits
+                .handle_established_outbound_connection(
+                    ConnectionId::new_unchecked(3),
+                    PeerId::random(),
+                    &address,
+                    Endpoint::Dialer,
+                    PortUse::Reuse,
+                )
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_max_established_per_peer_still_enforced_independently() {
+        let mut config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+        config.network.max_established = 10;
+        config.network.max_established_incoming = 10;
+        config.network.max_established_outgoing = 10;
+        config.network.max_established_per_peer = 1;
+        let mut node = build_test_node(config);
+        let limits = &mut node.swarm.behaviour_mut().limits;
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+
+        let peer_one = PeerId::random();
+        let connection_one = ConnectionId::new_unchecked(1);
+        assert!(
+            limits
+                .handle_established_inbound_connection(connection_one, peer_one, &address, &address)
+                .is_ok()
+        );
+        limits.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer_one,
+            connection_id: connection_one,
+            endpoint: &ConnectedPoint::Listener {
+                local_addr: address.clone(),
+                send_back_addr: address.clone(),
+            },
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+
+        let denied = limits
+            .handle_established_outbound_connection(
+                ConnectionId::new_unchecked(2),
+                peer_one,
+                &address,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .err()
+            .expect("second connection to same peer must be denied");
+        let exceeded = denied
+            .downcast::<Exceeded>()
+            .expect("expected connection_limits::Exceeded");
+        assert_eq!(exceeded.limit(), 1);
+        assert!(
+            exceeded
+                .to_string()
+                .contains("at most 1 established connections per peer")
+        );
+
+        assert!(
+            limits
+                .handle_established_outbound_connection(
+                    ConnectionId::new_unchecked(3),
+                    PeerId::random(),
+                    &address,
+                    Endpoint::Dialer,
+                    PortUse::Reuse,
+                )
+                .is_ok()
+        );
     }
 }
