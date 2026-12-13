@@ -5,6 +5,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::consensus::encode::serialize_hex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -400,6 +401,8 @@ impl BitcoindRpcClient {
         }
     }
 
+    /// Submit a block and return "null" only when bitcoind accepts it.
+    /// A string result carries the reason bitcoind returned.
     pub async fn submit_block(&self, block: &bitcoin::Block) -> Result<String, BitcoindRpcError> {
         // Serialize the block to hex string
         let block_hex = serialize_hex(block);
@@ -408,8 +411,13 @@ impl BitcoindRpcClient {
         let params = vec![serde_json::Value::String(block_hex)];
 
         // Make the RPC request - submitblock returns null on success, or error string on failure
-        let result: serde_json::Value = self.request("submitblock", params).await?;
-        Ok(result.to_string())
+        match self.request("submitblock", params).await? {
+            Value::Null => Ok("null".to_string()),
+            Value::String(reason) => Err(BitcoindRpcError::Other(reason)),
+            _ => Err(BitcoindRpcError::ParseError {
+                message: "Expected null or a string from submitblock".to_string(),
+            }),
+        }
     }
 }
 
@@ -766,6 +774,44 @@ mod tests {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert!(matches!(error, BitcoindRpcError::ParseError { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_reports_reason() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "high-hash",
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert_eq!(error.to_string(), "high-hash");
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_unexpected_result() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": false,
                 "error": null,
                 "id": 0
             })))
