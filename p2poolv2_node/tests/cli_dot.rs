@@ -56,3 +56,16 @@ fn candidates_dot_requires_database_path() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("--dot requires --db-path"), "{error}");
 }
+
+#[test]
+fn dag_dot_requires_database_path() {
+    let output = Command::new(env!("CARGO_BIN_EXE_p2poolv2_cli"))
+        .env_remove("P2POOL_CONFIG")
+        .args(["dag", "--dot"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--dot requires --db-path"), "{error}");
+}

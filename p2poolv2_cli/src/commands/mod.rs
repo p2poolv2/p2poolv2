@@ -219,9 +219,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             let config = Config::load(config_path)?;
             commands::peers::execute(command, &config.api).await?;
         }
-        Some(Commands::Shares { dot: true, .. } | Commands::Candidates { dot: true, .. })
-            if cli.db_path.is_none() =>
-        {
+        Some(
+            Commands::Shares { dot: true, .. }
+            | Commands::Candidates { dot: true, .. }
+            | Commands::Dag { dot: true, .. },
+        ) if cli.db_path.is_none() => {
             return Err("--dot requires --db-path".into());
         }
         Some(
