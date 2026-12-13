@@ -278,10 +278,13 @@ impl BitcoindRpcClient {
     }
 
     /// Get current bitcoin difficulty from bitcoind rpc
+    /// Returns `BitcoindRpcError::ParseError` when the result is not a number.
     pub async fn get_difficulty(&self) -> Result<f64, BitcoindRpcError> {
         let params: Vec<serde_json::Value> = vec![];
         let result: serde_json::Value = self.request("getdifficulty", params).await?;
-        Ok(result.as_f64().unwrap())
+        result.as_f64().ok_or_else(|| BitcoindRpcError::ParseError {
+            message: format!("getdifficulty returned a non-numeric result: {result}"),
+        })
     }
 
     pub async fn getblockchaininfo(&self) -> Result<GetBlockchainInfo, BitcoindRpcError> {
@@ -504,6 +507,36 @@ mod tests {
         let difficulty = client.get_difficulty().await.unwrap();
 
         assert_eq!(difficulty, 1234.56);
+    }
+
+    #[tokio::test]
+    async fn test_get_difficulty_rejects_null_result() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(header("Authorization", "Basic cDJwb29sOnAycG9vbA=="))
+            .and(body_json(serde_json::json!({
+                "method": "getdifficulty",
+                "params": [],
+                "id": 0
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": null,
+                "error": null,
+                "id": 0
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let result = client.get_difficulty().await;
+
+        assert!(matches!(
+            result,
+            Err(BitcoindRpcError::ParseError { message })
+                if message == "getdifficulty returned a non-numeric result: null"
+        ));
     }
 
     #[tokio::test]
