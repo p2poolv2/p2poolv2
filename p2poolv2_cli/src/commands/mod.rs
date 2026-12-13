@@ -188,6 +188,7 @@ pub enum PeersCommands {
     },
 }
 
+/// Run the selected command. DOT output requires a local database.
 pub async fn run() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
 
@@ -217,6 +218,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or("Config file required for peers commands. Use --config")?;
             let config = Config::load(config_path)?;
             commands::peers::execute(command, &config.api).await?;
+        }
+        Some(Commands::Shares { dot: true, .. }) if cli.db_path.is_none() => {
+            return Err("--dot requires --db-path".into());
         }
         Some(
             Commands::Info
