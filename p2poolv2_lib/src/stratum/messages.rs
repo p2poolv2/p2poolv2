@@ -760,4 +760,11 @@ mod tests {
                 if configure.params.1.version_rolling_min_bit_count == Some(2)
         ));
     }
+
+    #[test]
+    fn test_parse_configure_rejects_non_hex_min_bit_count() {
+        let json = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":"sixteen"}]}"#;
+        let result = serde_json::from_str::<Request>(json);
+        assert!(result.is_err());
+    }
 }
