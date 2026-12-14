@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use bitcoin::Network;
 use p2poolv2_lib::accounting::payout::sharechain_pplns::PplnsWindow;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
@@ -15,6 +16,8 @@ use std::sync::{Arc, RwLock};
 
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio::task;
 
 use crate::common;
 
@@ -645,4 +648,44 @@ async fn test_share_sync_across_a_hop_by_header_sync() {
         .shutdown()
         .await
         .expect("Failed to shutdown node 3");
+}
+
+#[test_log::test(tokio::test)]
+async fn test_node_handle_new_returns_error_for_invalid_listen_address() {
+    let config = common::default_test_config().with_listen_address("not-a-multiaddr".to_string());
+    let temp_dir = tempdir().unwrap();
+    let store = Arc::new(Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx, write_rx) = write_channel();
+    let store_writer = StoreWriter::new(store.clone(), write_rx);
+    task::spawn_blocking(move || store_writer.run());
+    let store_handle = StoreHandle::new(store, write_tx);
+    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network());
+    chain_store_handle
+        .init_or_setup_genesis(ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap())
+        .await
+        .unwrap();
+    let (_emissions_tx, emissions_rx) = mpsc::channel::<Emission>(10);
+    let stats_dir = tempdir().unwrap();
+    let metrics = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+        .await
+        .unwrap();
+    let (notify_tx, _notify_rx) = mpsc::channel::<NotifyCmd>(10);
+
+    let result = NodeHandle::new(
+        config,
+        chain_store_handle,
+        emissions_rx,
+        metrics,
+        create_monitoring_event_channel(),
+        notify_tx,
+        Arc::new(RwLock::new(PplnsWindow::new(Network::Signet))),
+    )
+    .await;
+
+    let error = result.err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Invalid listen address not-a-multiaddr")
+    );
 }

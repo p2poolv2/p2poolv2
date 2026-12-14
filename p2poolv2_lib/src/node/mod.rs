@@ -208,12 +208,11 @@ impl Node {
         monitoring_event_sender: MonitoringEventSender,
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
         response_worker_tx: ResponseWorkerSender,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let id_keys = libp2p::identity::Keypair::generate_ed25519();
 
-        let genesis_hash = ShareBlock::build_genesis_for_network(config.stratum.chain)
-            .map_err(|error| -> Box<dyn Error> { error })?
-            .block_hash();
+        let genesis_hash =
+            ShareBlock::build_genesis_for_network(config.stratum.chain)?.block_hash();
         let network_protocol = network_prologue(config.stratum.chain, genesis_hash);
 
         let behavior = match P2PoolBehaviour::new(&id_keys, &config, genesis_hash) {
