@@ -401,9 +401,18 @@ impl BitcoindRpcClient {
         }
     }
 
-    /// Submit a block and return "null" only when bitcoind accepts it.
-    /// A string result carries the reason bitcoind returned.
-    pub async fn submit_block(&self, block: &bitcoin::Block) -> Result<String, BitcoindRpcError> {
+    /// Submit a block and return Ok when bitcoind accepts it or already
+    /// holds it as valid.
+    ///
+    /// Ok carries None when bitcoind returns null, or Some with the string
+    /// bitcoind returned for "duplicate", "inconclusive" or
+    /// "duplicate-inconclusive". Any other string, such as "high-hash" or
+    /// "duplicate-invalid", is a rejection and is returned as
+    /// `BitcoindRpcError::Other` carrying that reason.
+    pub async fn submit_block(
+        &self,
+        block: &bitcoin::Block,
+    ) -> Result<Option<String>, BitcoindRpcError> {
         // Serialize the block to hex string
         let block_hex = serialize_hex(block);
 
@@ -412,13 +421,25 @@ impl BitcoindRpcClient {
 
         // Make the RPC request - submitblock returns null on success, or error string on failure
         match self.request("submitblock", params).await? {
-            Value::Null => Ok("null".to_string()),
+            Value::Null => Ok(None),
+            Value::String(reason) if is_accepted_submitblock_result(&reason) => Ok(Some(reason)),
             Value::String(reason) => Err(BitcoindRpcError::Other(reason)),
             _ => Err(BitcoindRpcError::ParseError {
                 message: "Expected null or a string from submitblock".to_string(),
             }),
         }
     }
+}
+
+/// Return true for the submitblock strings that mean bitcoind holds the
+/// block as valid: it already had the block ("duplicate"), or accepted it
+/// without making it the chain tip ("inconclusive",
+/// "duplicate-inconclusive").
+fn is_accepted_submitblock_result(reason: &str) -> bool {
+    matches!(
+        reason,
+        "duplicate" | "inconclusive" | "duplicate-inconclusive"
+    )
 }
 
 #[cfg(test)]
@@ -766,7 +787,7 @@ mod tests {
         let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
 
         let result = client.submit_block(&block).await.unwrap();
-        assert_eq!(result, "null"); // Successful submission returns null
+        assert_eq!(result, None); // Successful submission returns null
     }
 
     #[tokio::test]
@@ -804,6 +825,82 @@ mod tests {
         let block = genesis_block(Network::Regtest);
         let error = client.submit_block(&block).await.unwrap_err();
         assert_eq!(error.to_string(), "high-hash");
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_duplicate_is_accepted() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate",
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let result = client.submit_block(&block).await.unwrap();
+        assert_eq!(result.as_deref(), Some("duplicate"));
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_inconclusive_is_accepted() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "inconclusive",
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let result = client.submit_block(&block).await.unwrap();
+        assert_eq!(result.as_deref(), Some("inconclusive"));
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_duplicate_inconclusive_is_accepted() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate-inconclusive",
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let result = client.submit_block(&block).await.unwrap();
+        assert_eq!(result.as_deref(), Some("duplicate-inconclusive"));
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_duplicate_invalid_reports_reason() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate-invalid",
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert_eq!(error.to_string(), "duplicate-invalid");
     }
 
     #[tokio::test]
