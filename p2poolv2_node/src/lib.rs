@@ -191,7 +191,15 @@ async fn stop_electrum_server(electrum_task: JoinHandle<()>) {
 /// The caller can wire extra producers (e.g. a sim emitter) into
 /// `NodeHandles::emissions_tx` and `NodeHandles::template_rx` before
 /// calling `NodeRunner::run()`.
+///
+/// An invalid `[stratum]` section is reported and returns an error before
+/// the store is opened or the Bitcoin node is contacted.
 pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), ExitCode> {
+    let stratum_config = config.stratum.clone().parse().map_err(|error| {
+        error!("Invalid stratum config: {error}");
+        ExitCode::FAILURE
+    })?;
+
     let exit_sender = watch::Sender::new(ShutdownReason::None);
     let sig_handle = setup_signal_handler(exit_sender.clone());
 
@@ -272,7 +280,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         exit_sender.subscribe(),
     );
 
-    let stratum_config = config.stratum.clone().parse().unwrap();
     let network = stratum_config.network();
     build_fork_schedule(stratum_config.chain, &config.forks);
     let bitcoinrpc_config = config.bitcoinrpc.clone();
@@ -518,4 +525,34 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     };
 
     Ok((handles, runner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::Config as LayeredConfig;
+    use config::{File, FileFormat};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn build_node_rejects_invalid_stratum_config_before_opening_store() {
+        let store_directory = tempdir().unwrap();
+        let store_path = store_directory.path().join("store");
+        let config = LayeredConfig::builder()
+            .add_source(File::from_str(
+                include_str!("../../config.sample.toml"),
+                FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize::<Config>()
+            .unwrap()
+            .with_store_path(store_path.to_str().unwrap().to_string())
+            .with_stratum_bootstrap_address("not-an-address".to_string());
+
+        let result = build_node(config).await;
+
+        assert!(result.is_err());
+        assert!(!store_path.exists());
+    }
 }
