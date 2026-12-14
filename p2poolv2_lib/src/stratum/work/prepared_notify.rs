@@ -20,7 +20,7 @@ use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoin::WitnessProgram;
-use bitcoin::hashes::{self, Hash};
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{Address, BlockHash, CompactTarget};
 use std::sync::Arc;
@@ -55,13 +55,45 @@ const LOCKTIME_HEX_LENGTH: usize = HEX_PER_BYTE * LOCKTIME_LENGTH;
 /// locktime. A coinbase built any other way would place each miner's
 /// commitment in the wrong bytes, and every share would then fail validation
 /// with nothing pointing back here.
+///
+/// With no dummy commitment, the expected opcodes and hash are empty, so the
+/// entire output section stays in the middle.
+///
+/// Expected layout, widths in hex chars:
+///
+/// ```text
+/// With a commitment (P2Poolv2):
+///
+/// | 08 <nsecs> | pool_sig, sequence, outputs.. | 6a20 | <commitment hash> | locktime |
+/// |     18     |            variable           |  4   |        64         |    8     |
+///              |<-------------- middle -------------->|                   |<locktime>|
+///
+/// Without a commitment (Hydrapool):
+///
+/// | 08 <nsecs> | pool_sig, sequence, outputs.. | locktime |
+/// |     18     |            variable           |    8     |
+///              |<---------- middle ----------->|<locktime>|
+/// ```
+///
+/// The nsecs push and the commitment hash are per-miner, so they are left
+/// out of the returned parts; the `6a20` opcodes stay at the end of the
+/// middle.
 fn split_coinbase2(
     coinbase2: &str,
-    dummy_commitment_hex: &str,
+    dummy_commitment_hex: Option<&str>,
 ) -> Result<(String, String), WorkError> {
+    let (expected_opcodes_hex, expected_commitment_hex, commitment_hash_length) =
+        match dummy_commitment_hex {
+            Some(dummy_commitment_hex) => (
+                COMMITMENT_SCRIPT_OPCODES_HEX,
+                dummy_commitment_hex,
+                COMMITMENT_HASH_HEX_LENGTH,
+            ),
+            None => ("", "", 0),
+        };
     let minimum_length = NSECS_PUSH_HEX_LENGTH
-        + COMMITMENT_SCRIPT_OPCODES_HEX.len()
-        + COMMITMENT_HASH_HEX_LENGTH
+        + expected_opcodes_hex.len()
+        + commitment_hash_length
         + LOCKTIME_HEX_LENGTH;
     if coinbase2.len() < minimum_length {
         return Err(WorkError {
@@ -69,12 +101,12 @@ fn split_coinbase2(
         });
     }
     let locktime_start = coinbase2.len() - LOCKTIME_HEX_LENGTH;
-    let commitment_start = locktime_start - COMMITMENT_HASH_HEX_LENGTH;
-    let opcodes_start = commitment_start - COMMITMENT_SCRIPT_OPCODES_HEX.len();
+    let commitment_start = locktime_start - commitment_hash_length;
+    let opcodes_start = commitment_start - expected_opcodes_hex.len();
 
     let has_expected_layout = coinbase2.starts_with(NSECS_PUSH_OPCODE_HEX)
-        && &coinbase2[opcodes_start..commitment_start] == COMMITMENT_SCRIPT_OPCODES_HEX
-        && &coinbase2[commitment_start..locktime_start] == dummy_commitment_hex;
+        && &coinbase2[opcodes_start..commitment_start] == expected_opcodes_hex
+        && &coinbase2[commitment_start..locktime_start] == expected_commitment_hex;
     if !has_expected_layout {
         return Err(WorkError {
             message: "coinbase2 does not start with the nsecs push and end with the commitment output and locktime".to_string(),
@@ -96,6 +128,7 @@ fn split_coinbase2(
 /// Only the nsecs push and the 32 commitment bytes differ between miners, and
 /// both are fixed size, so the padding that block-aligns the prefix is the same
 /// for every miner on a template.
+/// Hydrapool omits both the padding and the share commitment output.
 ///
 /// The JSON template has fixed-size placeholders for job_id and the full coinbase2.
 /// The commitment encoding is split into a prefix (fields before time) and a
@@ -110,6 +143,8 @@ pub struct PreparedNotifyParams {
     coinbase2_offset: usize,
     /// Length of the coinbase2 placeholder in json_template
     coinbase2_placeholder_len: usize,
+    /// Whether coinbase2 has a slot for the miner's share commitment hash.
+    include_share_commitment: bool,
     /// Pre-serialized commitment fields before time:
     /// prev_share_blockhash + uncles + bits
     commitment_prefix: Vec<u8>,
@@ -240,6 +275,7 @@ pub(crate) struct PreparedNotifyParamsBuilder {
     donation: Option<u16>,
     fee_address: Option<Address>,
     fee: Option<u16>,
+    include_share_commitment: bool,
 }
 
 impl PreparedNotifyParamsBuilder {
@@ -262,6 +298,7 @@ impl PreparedNotifyParamsBuilder {
             donation: None,
             fee_address: None,
             fee: None,
+            include_share_commitment: true,
         }
     }
 
@@ -300,6 +337,11 @@ impl PreparedNotifyParamsBuilder {
         self
     }
 
+    pub fn include_share_commitment(mut self, include: bool) -> Self {
+        self.include_share_commitment = include;
+        self
+    }
+
     /// Build the PreparedNotifyParams by constructing the coinbase transaction
     /// with a dummy commitment hash, splitting it, and constructing the
     /// pre-serialized JSON template.
@@ -307,6 +349,7 @@ impl PreparedNotifyParamsBuilder {
     /// coinbase1 is static (same for all miners). coinbase2 is split around its
     /// two per-miner parts -- the nsecs push at the front and the commitment
     /// hash bytes before the locktime -- into a static middle and locktime.
+    /// For Hydrapool only the nsecs push varies between miners.
     ///
     /// Returns an error when the template does not leave enough block weight
     /// for the coinbase, since a block found on it would be rejected. The
@@ -328,7 +371,9 @@ impl PreparedNotifyParamsBuilder {
         // After split_coinbase, coinbase1 is fully static, coinbase2 starts
         // with [nsecs_push][pool_sig_push]... and ends with
         // [commitment_hash][locktime].
-        let dummy_commitment_hash = hashes::sha256::Hash::from_byte_array([0xab_u8; 32]);
+        let dummy_commitment_hash = self
+            .include_share_commitment
+            .then_some(sha256::Hash::from_byte_array([0xab_u8; 32]));
 
         let coinbase = build_bitcoin_coinbase_transaction(
             Version::TWO,
@@ -337,7 +382,7 @@ impl PreparedNotifyParamsBuilder {
             coinbaseaux,
             witness_commitment.as_ref(),
             &self.pool_signature,
-            Some(dummy_commitment_hash),
+            dummy_commitment_hash,
             0u64,
             None,
         )?;
@@ -348,10 +393,10 @@ impl PreparedNotifyParamsBuilder {
 
         let (coinbase1, coinbase2_full) = split_coinbase(&coinbase)?;
 
-        let (coinbase2_middle, coinbase2_locktime) = split_coinbase2(
-            &coinbase2_full,
-            &hex::encode(dummy_commitment_hash.as_byte_array()),
-        )?;
+        let dummy_commitment_hex =
+            dummy_commitment_hash.map(|hash| hex::encode(hash.as_byte_array()));
+        let (coinbase2_middle, coinbase2_locktime) =
+            split_coinbase2(&coinbase2_full, dummy_commitment_hex.as_deref())?;
 
         // Pre-compute merkle branches
         let merkle_branches_raw = build_merkle_branches_for_template(&self.template);
@@ -399,6 +444,7 @@ impl PreparedNotifyParamsBuilder {
             job_id_offset,
             coinbase2_offset,
             coinbase2_placeholder_len,
+            include_share_commitment: self.include_share_commitment,
             commitment_prefix,
             commitment_suffix,
             prev_share_blockhash: self.prev_share_blockhash,
@@ -457,7 +503,7 @@ fn build_per_miner_coinbase2(
     let mut coinbase2 = String::with_capacity(
         NSECS_PUSH_HEX_LENGTH
             + coinbase2_middle.len()
-            + COMMITMENT_HASH_HEX_LENGTH
+            + commitment_hash_hex.len()
             + coinbase2_locktime.len(),
     );
     coinbase2.push_str("08");
@@ -475,6 +521,8 @@ fn build_per_miner_coinbase2(
 /// When either address is None (solo or Hydrapool mode), a commitment hash is
 /// still computed from whatever is available, but no `ShareCommitment` is built:
 /// a share needs both a bitcoin payout identity and a share chain owner.
+/// This applies to jobs with a commitment slot. Hydrapool jobs skip both
+/// the digest and the stored commitment regardless of the supplied addresses.
 pub(crate) fn build_notify_from_prepared(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
@@ -487,8 +535,12 @@ pub(crate) fn build_notify_from_prepared(
 
     // Build ShareCommitment only when both addresses are available: the share
     // chain coinbase needs an owner and the bitcoin coinbase needs a payee.
-    let share_commitment = match (miner_bitcoin_address, miner_address) {
-        (Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
+    let share_commitment = match (
+        prepared.include_share_commitment,
+        miner_bitcoin_address,
+        miner_address,
+    ) {
+        (true, Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
             prev_share_blockhash: prepared.prev_share_blockhash,
             uncles: prepared.uncles.clone(),
             miner_bitcoin_address: bitcoin_address.clone(),
@@ -507,13 +559,17 @@ pub(crate) fn build_notify_from_prepared(
     // The hash the miner embeds in its bitcoin coinbase must be the hash of the
     // commitment we store, so derive one from the other rather than building
     // the same digest twice.
-    let commitment_hash_hex = get_commitment_hex(
-        &prepared.commitment_prefix,
-        fresh_time,
-        &prepared.commitment_suffix,
-        miner_bitcoin_address,
-        miner_address.map(|address| address.witness_program()),
-    );
+    let commitment_hash_hex = if prepared.include_share_commitment {
+        get_commitment_hex(
+            &prepared.commitment_prefix,
+            fresh_time,
+            &prepared.commitment_suffix,
+            miner_bitcoin_address,
+            miner_address.map(|address| address.witness_program()),
+        )
+    } else {
+        String::new()
+    };
 
     // Build per-miner coinbase2
     let coinbase2 = build_per_miner_coinbase2(
@@ -556,6 +612,7 @@ pub(crate) fn build_notify_from_prepared(
 mod tests {
     use super::*;
     use crate::stratum::work::block_template::BlockTemplate;
+    use crate::stratum::work::coinbase::extract_outputs_from_coinbase2;
     use crate::stratum::work::tracker::{JobId, start_tracker_actor};
     use crate::test_utils::make_test_share_address;
     use crate::test_utils::make_test_share_program;
@@ -906,6 +963,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_notify_without_witness_or_share_commitment_keeps_only_payout() {
+        let mut template = test_template();
+        template.transactions.clear();
+        template.default_witness_commitment = None;
+        let payout = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(template.coinbasevalue),
+            script_pubkey: test_address().script_pubkey(),
+        };
+        let locktime = hex::encode((template.height - 1).to_le_bytes());
+        let prepared = test_notify_params_builder(Arc::new(template), false)
+            .include_share_commitment(false)
+            .build()
+            .unwrap();
+        let tracker = start_tracker_actor();
+
+        let notify = build_notify_from_prepared(&prepared, None, None, &tracker).unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&notify).unwrap();
+        let coinbase2 = parsed["params"][3].as_str().unwrap();
+        let outputs = extract_outputs_from_coinbase2(coinbase2, b"test_pool".len()).unwrap();
+        assert_eq!(outputs, vec![payout]);
+        assert!(coinbase2.ends_with(&locktime));
+    }
+
+    #[tokio::test]
+    async fn test_job_without_commitment_keeps_miner_coinbase_in_tracker() {
+        let tracker = start_tracker_actor();
+        let prepared = test_notify_params_builder(Arc::new(test_template()), false)
+            .include_share_commitment(false)
+            .build()
+            .unwrap();
+
+        let notify = build_notify_from_prepared(
+            &prepared,
+            Some(&test_address()),
+            Some(&make_test_share_address(1, Network::Signet)),
+            &tracker,
+        )
+        .unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&notify).unwrap();
+        let params = &parsed["params"];
+        let job_id = JobId(u64::from_str_radix(params[0].as_str().unwrap(), 16).unwrap());
+        let job = tracker.get_job(job_id).unwrap();
+        assert!(job.share_commitment.is_none());
+        assert_eq!(job.coinbase1, params[2].as_str().unwrap());
+        assert_eq!(job.coinbase2, params[3].as_str().unwrap());
+        assert_eq!(
+            &job.coinbase2[2..NSECS_PUSH_HEX_LENGTH],
+            hex::encode(job.coinbase_nsecs.to_le_bytes())
+        );
+    }
+
+    #[tokio::test]
     async fn test_build_notify_from_prepared_with_none_address() {
         let template = Arc::new(test_template());
         let tracker_handle = start_tracker_actor();
@@ -954,7 +1065,7 @@ mod tests {
 
     #[test]
     fn test_split_coinbase2_separates_middle_and_locktime() {
-        let dummy_commitment_hash = hashes::sha256::Hash::from_byte_array([0xab_u8; 32]);
+        let dummy_commitment_hash = sha256::Hash::from_byte_array([0xab_u8; 32]);
         let coinbase = build_bitcoin_coinbase_transaction(
             Version::TWO,
             &[OutputPair {
@@ -973,7 +1084,7 @@ mod tests {
         let (_coinbase1, coinbase2) = split_coinbase(&coinbase).unwrap();
         let dummy_commitment_hex = hex::encode(dummy_commitment_hash.as_byte_array());
 
-        let (middle, locktime) = split_coinbase2(&coinbase2, &dummy_commitment_hex).unwrap();
+        let (middle, locktime) = split_coinbase2(&coinbase2, Some(&dummy_commitment_hex)).unwrap();
 
         assert_eq!(
             format!(
@@ -1007,14 +1118,37 @@ mod tests {
         .unwrap();
         let (_coinbase1, coinbase2) = split_coinbase(&coinbase).unwrap();
 
-        let result = split_coinbase2(&coinbase2, &hex::encode([0xab_u8; 32]));
+        let result = split_coinbase2(&coinbase2, Some(&hex::encode([0xab_u8; 32])));
 
         assert!(result.is_err());
     }
 
     #[test]
+    fn test_split_coinbase2_preserves_outputs_without_a_commitment() {
+        let coinbase2 = "080000000000000000ffffffff010100000000000000015163000000";
+
+        let (middle, locktime) = split_coinbase2(coinbase2, None).unwrap();
+
+        assert_eq!(middle, "ffffffff0101000000000000000151");
+        assert_eq!(locktime, "63000000");
+    }
+
+    #[test]
+    fn test_split_coinbase2_rejects_wrong_nsecs_opcode() {
+        let hash = hex::encode([0xab_u8; 32]);
+        let coinbase2 = format!("0700000000000000006a20{hash}00000000");
+
+        let error = split_coinbase2(&coinbase2, Some(&hash)).unwrap_err();
+
+        assert_eq!(
+            error.message,
+            "coinbase2 does not start with the nsecs push and end with the commitment output and locktime"
+        );
+    }
+
+    #[test]
     fn test_split_coinbase2_rejects_short_coinbase2() {
-        let result = split_coinbase2("08", &hex::encode([0xab_u8; 32]));
+        let result = split_coinbase2("08", Some(&hex::encode([0xab_u8; 32])));
         assert!(result.unwrap_err().message.contains("too short"));
     }
 }
