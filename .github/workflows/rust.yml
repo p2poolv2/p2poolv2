@@ -56,7 +56,7 @@ jobs:
           toolchain: 1.99.0
 
       - name: Install latest nextest release
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest
 
@@ -85,7 +85,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Install cargo-llvm-cov and nextest
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov,nextest
       # Without a cache every run rebuilds librocksdb-sys from C++ source
