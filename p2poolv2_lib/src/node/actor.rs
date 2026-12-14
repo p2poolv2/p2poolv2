@@ -89,8 +89,7 @@ impl NodeHandle {
             monitoring_event_sender,
             notify_tx,
             pplns_window,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
 
         tokio::spawn(async move {
             node_actor.run().await;
@@ -346,7 +345,7 @@ impl NodeActor {
         monitoring_event_sender: MonitoringEventSender,
         notify_tx: NotifySender,
         pplns_window: Arc<RwLock<PplnsWindow>>,
-    ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error>> {
+    ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error + Send + Sync>> {
         // Create organise channel
         let (organise_tx, organise_rx) = create_organise_channel();
         // Header sync (response worker) wakes the organise worker with this.
@@ -373,8 +372,7 @@ impl NodeActor {
         let block_fetcher_tx_for_response = block_fetcher_tx.clone();
         let block_receiver_tx_for_response = block_receiver_tx.clone();
 
-        let pool_difficulty = PoolDifficulty::build(&chain_store_handle)
-            .map_err(|error| -> Box<dyn Error> { Box::new(error) })?;
+        let pool_difficulty = PoolDifficulty::build(&chain_store_handle)?;
 
         // The clone is redundant for the real PoolDifficulty, which is Copy, but
         // mockall_double swaps in the non-Copy MockPoolDifficulty under cfg(test)
