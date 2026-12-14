@@ -9,8 +9,17 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// Denominator for the 1/8 new sample and 7/8 previous value smoothing weight.
+const ROUND_TRIP_TIME_SMOOTHING_WEIGHT: u32 = 8;
+
+/// Convert a duration to whole milliseconds, clamping to the response integer range.
+fn duration_to_milliseconds(duration: Duration) -> u64 {
+    // This explicitly clamps an unreachable millisecond overflow.
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Ping failures, as reported by libp2p, after which a connection is treated as
 /// unresponsive and closed.
@@ -34,6 +43,8 @@ pub struct PeerInfo {
     pub ip: Option<IpAddr>,
     pub connected_at: Instant,
     pub direction: ConnectionDirection,
+    latest_round_trip_time: Option<Duration>,
+    smoothed_round_trip_time: Option<Duration>,
 }
 
 /// Serializable peer info returned by the API.
@@ -44,6 +55,10 @@ pub struct PeerInfoResponse {
     pub address: String,
     pub direction: ConnectionDirection,
     pub connected_secs: u64,
+    /// Latest successful ping round trip time in whole milliseconds.
+    pub latest_round_trip_time_milliseconds: Option<u64>,
+    /// Smoothed ping round trip time in whole milliseconds.
+    pub smoothed_round_trip_time_milliseconds: Option<u64>,
 }
 
 /// Result of processing a new connection.
@@ -192,6 +207,8 @@ impl ConnectionTracker {
             ip,
             connected_at: Instant::now(),
             direction,
+            latest_round_trip_time: None,
+            smoothed_round_trip_time: None,
         };
         self.connected_peers
             .entry(peer_id)
@@ -208,6 +225,23 @@ impl ConnectionTracker {
     pub(crate) fn handle_closed(&mut self, peer_id: &PeerId, remaining_connections: u32) {
         if remaining_connections == 0 {
             self.connected_peers.remove(peer_id);
+        }
+    }
+
+    /// Record a successful round trip time sample for a connected peer.
+    pub(crate) fn record_round_trip_time(&mut self, peer_id: &PeerId, round_trip_time: Duration) {
+        if let Some(peer_info) = self.connected_peers.get_mut(peer_id) {
+            peer_info.latest_round_trip_time = Some(round_trip_time);
+            peer_info.smoothed_round_trip_time = Some(
+                peer_info
+                    .smoothed_round_trip_time
+                    .map(|previous_round_trip_time| {
+                        (previous_round_trip_time * (ROUND_TRIP_TIME_SMOOTHING_WEIGHT - 1)
+                            + round_trip_time)
+                            / ROUND_TRIP_TIME_SMOOTHING_WEIGHT
+                    })
+                    .unwrap_or(round_trip_time),
+            );
         }
     }
 
@@ -282,6 +316,7 @@ impl ConnectionTracker {
     }
 
     /// Build a list of connected peer info responses.
+    /// Round trip times are represented in whole milliseconds.
     pub(crate) fn get_peer_infos(&self) -> Vec<PeerInfoResponse> {
         let now = Instant::now();
         self.connected_peers
@@ -292,6 +327,12 @@ impl ConnectionTracker {
                 address: info.address.to_string(),
                 direction: info.direction.clone(),
                 connected_secs: now.duration_since(info.connected_at).as_secs(),
+                latest_round_trip_time_milliseconds: info
+                    .latest_round_trip_time
+                    .map(duration_to_milliseconds),
+                smoothed_round_trip_time_milliseconds: info
+                    .smoothed_round_trip_time
+                    .map(duration_to_milliseconds),
             })
             .collect()
     }
@@ -615,5 +656,107 @@ mod tests {
 
         assert_eq!(tracker.connections_total(), 2);
         assert_eq!(tracker.connected_peer_count(), 1);
+    }
+
+    #[test]
+    fn test_first_round_trip_time_sample_seeds_both_values() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+        let round_trip_time = Duration::from_millis(32);
+
+        tracker.record_round_trip_time(&peer_id, round_trip_time);
+
+        let peer_infos = tracker.get_peer_infos();
+        assert_eq!(peer_infos[0].latest_round_trip_time_milliseconds, Some(32));
+        assert_eq!(
+            peer_infos[0].smoothed_round_trip_time_milliseconds,
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn test_second_round_trip_time_sample_updates_latest_and_smoothed_values() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
+        let latest_round_trip_time = Duration::from_millis(96);
+
+        tracker.record_round_trip_time(&peer_id, latest_round_trip_time);
+
+        let peer_infos = tracker.get_peer_infos();
+        assert_eq!(peer_infos[0].latest_round_trip_time_milliseconds, Some(96));
+        assert_eq!(
+            peer_infos[0].smoothed_round_trip_time_milliseconds,
+            Some(40)
+        );
+    }
+
+    #[test]
+    fn test_round_trip_time_sample_for_unknown_peer_is_ignored() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
+
+        assert!(tracker.get_peer_infos().is_empty());
+        assert_eq!(tracker.connected_peer_count(), 0);
+    }
+
+    #[test]
+    fn test_samples_from_multiple_connections_share_peer_values() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+        tracker.handle_established(peer_id, &make_listener_endpoint("/ip4/5.6.7.8/tcp/12345"));
+
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(96));
+
+        let peer_infos = tracker.get_peer_infos();
+        assert_eq!(peer_infos[0].latest_round_trip_time_milliseconds, Some(96));
+        assert_eq!(
+            peer_infos[0].smoothed_round_trip_time_milliseconds,
+            Some(40)
+        );
+    }
+
+    #[test]
+    fn test_last_connection_closed_clears_round_trip_times() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
+
+        tracker.handle_closed(&peer_id, 0);
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+
+        let peer_infos = tracker.get_peer_infos();
+        assert_eq!(peer_infos[0].latest_round_trip_time_milliseconds, None);
+        assert_eq!(peer_infos[0].smoothed_round_trip_time_milliseconds, None);
+    }
+
+    #[test]
+    fn test_closing_one_of_two_connections_keeps_round_trip_times() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer_id = PeerId::random();
+        tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
+        tracker.handle_established(peer_id, &make_listener_endpoint("/ip4/5.6.7.8/tcp/12345"));
+        tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
+        let peer_infos = tracker.get_peer_infos();
+
+        tracker.handle_closed(&peer_id, 1);
+
+        let remaining_peer_infos = tracker.get_peer_infos();
+        assert_eq!(remaining_peer_infos.len(), 1);
+        assert_eq!(
+            remaining_peer_infos[0].latest_round_trip_time_milliseconds,
+            peer_infos[0].latest_round_trip_time_milliseconds
+        );
+        assert_eq!(
+            remaining_peer_infos[0].smoothed_round_trip_time_milliseconds,
+            peer_infos[0].smoothed_round_trip_time_milliseconds
+        );
     }
 }

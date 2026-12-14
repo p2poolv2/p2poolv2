@@ -197,7 +197,15 @@ optional `transactions` array (present only when
 
 Returns the list of currently connected peers.
 
-**Response:** JSON array of objects with a `peer_id` string field.
+**Response:** JSON array of objects with these fields:
+
+- `peer_id`: peer identifier string
+- `ip`: IP address string or `null`
+- `address`: multiaddress string
+- `direction`: connection direction
+- `connected_secs`: connection duration in whole seconds
+- `latest_round_trip_time_milliseconds`: latest successful ping round trip time in whole milliseconds, or `null`
+- `smoothed_round_trip_time_milliseconds`: smoothed ping round trip time in whole milliseconds, or `null`
 
 ### GET /pplns_shares
 

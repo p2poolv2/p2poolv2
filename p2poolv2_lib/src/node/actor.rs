@@ -234,12 +234,15 @@ impl NodeHandle {
         let peer_id_strings: Vec<String> = peer_ids.iter().map(|id| id.to_string()).collect();
         let peer_infos: Vec<PeerInfoResponse> = peer_ids
             .iter()
-            .map(|peer_id| PeerInfoResponse {
+            .enumerate()
+            .map(|(peer_index, peer_id)| PeerInfoResponse {
                 peer_id: peer_id.to_string(),
                 ip: Some("127.0.0.1".to_string()),
                 address: "/ip4/127.0.0.1/tcp/46884".to_string(),
                 direction: ConnectionDirection::Outbound,
                 connected_secs: 0,
+                latest_round_trip_time_milliseconds: (peer_index == 0).then_some(24),
+                smoothed_round_trip_time_milliseconds: (peer_index == 0).then_some(16),
             })
             .collect();
         let (command_tx, mut command_rx) = mpsc::channel::<Command>(32);

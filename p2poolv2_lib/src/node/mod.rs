@@ -684,10 +684,13 @@ impl Node {
 
     /// Handle ping events from the libp2p ping protocol.
     /// Ping failures are logged; libp2p handles connection closure automatically.
+    /// Successful round trip times are recorded for the connected peer.
     fn handle_ping_event(&mut self, event: libp2p::ping::Event) {
         match event.result {
             Ok(rtt) => {
                 debug!("Ping to {} succeeded, rtt: {:?}", event.peer, rtt);
+                self.connection_tracker
+                    .record_round_trip_time(&event.peer, rtt);
                 self.connection_tracker
                     .clear_ping_failures(event.connection);
             }
@@ -811,9 +814,9 @@ mod tests {
     use crate::node::validation_worker::create_validation_channel;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
-    use libp2p::core::Endpoint;
     use libp2p::core::transport::timeout::TransportTimeoutError;
     use libp2p::core::transport::{DialOpts as TransportDialOpts, PortUse, Transport};
+    use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
     use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
     use libp2p::tcp::Config as TcpConfig;
@@ -1370,6 +1373,35 @@ mod tests {
             result: Ok(Duration::from_millis(20)),
         });
         assert_eq!(node.connection_tracker.ping_failures(connection), 0);
+    }
+
+    #[tokio::test]
+    async fn test_failed_ping_leaves_round_trip_times_unchanged() {
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(7);
+        let endpoint = ConnectedPoint::Dialer {
+            address: "/ip4/1.2.3.4/tcp/46884".parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::New,
+        };
+        node.connection_tracker.handle_established(peer, &endpoint);
+        node.connection_tracker
+            .record_round_trip_time(&peer, Duration::from_millis(32));
+        let peer_infos = node.connection_tracker.get_peer_infos();
+
+        node.handle_ping_event(ping_failure(peer, connection));
+
+        let peer_infos_after_failure = node.connection_tracker.get_peer_infos();
+        assert_eq!(peer_infos_after_failure.len(), 1);
+        assert_eq!(
+            peer_infos_after_failure[0].latest_round_trip_time_milliseconds,
+            peer_infos[0].latest_round_trip_time_milliseconds
+        );
+        assert_eq!(
+            peer_infos_after_failure[0].smoothed_round_trip_time_milliseconds,
+            peer_infos[0].smoothed_round_trip_time_milliseconds
+        );
     }
 
     #[tokio::test]
