@@ -20,7 +20,7 @@ use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoin::WitnessProgram;
-use bitcoin::hashes::{self, Hash};
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{Address, BlockHash, CompactTarget};
 use std::sync::Arc;
@@ -56,38 +56,67 @@ const LOCKTIME_HEX_LENGTH: usize = HEX_PER_BYTE * LOCKTIME_LENGTH;
 /// commitment in the wrong bytes, and every share would then fail validation
 /// with nothing pointing back here.
 ///
-/// With no dummy commitment, the entire output section stays in the middle.
+/// With no dummy commitment, the expected opcodes and hash are empty, so the
+/// entire output section stays in the middle.
+///
+/// Expected layout, widths in hex chars:
+///
+/// ```text
+/// With a commitment (P2Poolv2):
+///
+/// | 08 <nsecs> | pool_sig, sequence, outputs.. | 6a20 | <commitment hash> | locktime |
+/// |     18     |            variable           |  4   |        64         |    8     |
+///              |<-------------- middle -------------->|                   |<locktime>|
+///
+/// Without a commitment (Hydrapool):
+///
+/// | 08 <nsecs> | pool_sig, sequence, outputs.. | locktime |
+/// |     18     |            variable           |    8     |
+///              |<---------- middle ----------->|<locktime>|
+/// ```
+///
+/// The nsecs push and the commitment hash are per-miner, so they are left
+/// out of the returned parts; the `6a20` opcodes stay at the end of the
+/// middle.
 fn split_coinbase2(
     coinbase2: &str,
     dummy_commitment_hex: Option<&str>,
 ) -> Result<(String, String), WorkError> {
-    let minimum_length = NSECS_PUSH_HEX_LENGTH + LOCKTIME_HEX_LENGTH;
+    let (expected_opcodes_hex, expected_commitment_hex, commitment_hash_length) =
+        match dummy_commitment_hex {
+            Some(dummy_commitment_hex) => (
+                COMMITMENT_SCRIPT_OPCODES_HEX,
+                dummy_commitment_hex,
+                COMMITMENT_HASH_HEX_LENGTH,
+            ),
+            None => ("", "", 0),
+        };
+    let minimum_length = NSECS_PUSH_HEX_LENGTH
+        + expected_opcodes_hex.len()
+        + commitment_hash_length
+        + LOCKTIME_HEX_LENGTH;
     if coinbase2.len() < minimum_length {
         return Err(WorkError {
             message: format!("coinbase2 of {} hex chars is too short", coinbase2.len()),
         });
     }
-    if !coinbase2.starts_with(NSECS_PUSH_OPCODE_HEX) {
+    let locktime_start = coinbase2.len() - LOCKTIME_HEX_LENGTH;
+    let commitment_start = locktime_start - commitment_hash_length;
+    let opcodes_start = commitment_start - expected_opcodes_hex.len();
+
+    let has_expected_layout = coinbase2.starts_with(NSECS_PUSH_OPCODE_HEX)
+        && &coinbase2[opcodes_start..commitment_start] == expected_opcodes_hex
+        && &coinbase2[commitment_start..locktime_start] == expected_commitment_hex;
+    if !has_expected_layout {
         return Err(WorkError {
-            message: "coinbase2 does not start with the nsecs push".to_string(),
+            message: "coinbase2 does not start with the nsecs push and end with the commitment output and locktime".to_string(),
         });
     }
 
-    let (body, locktime) = coinbase2.split_at(coinbase2.len() - LOCKTIME_HEX_LENGTH);
-    let outputs = &body[NSECS_PUSH_HEX_LENGTH..];
-    let middle = match dummy_commitment_hex {
-        Some(hash) => outputs
-            .strip_suffix(hash)
-            .filter(|prefix| {
-                hash.len() == COMMITMENT_HASH_HEX_LENGTH
-                    && prefix.ends_with(COMMITMENT_SCRIPT_OPCODES_HEX)
-            })
-            .ok_or_else(|| WorkError {
-                message: "coinbase2 is missing the expected commitment before locktime".to_string(),
-            })?,
-        None => outputs,
-    };
-    Ok((middle.to_string(), locktime.to_string()))
+    Ok((
+        coinbase2[NSECS_PUSH_HEX_LENGTH..commitment_start].to_string(),
+        coinbase2[locktime_start..].to_string(),
+    ))
 }
 
 /// Pre-serialized notify message with placeholders for per-miner fields.
@@ -344,7 +373,7 @@ impl PreparedNotifyParamsBuilder {
         // [commitment_hash][locktime].
         let dummy_commitment_hash = self
             .include_share_commitment
-            .then_some(hashes::sha256::Hash::from_byte_array([0xab_u8; 32]));
+            .then_some(sha256::Hash::from_byte_array([0xab_u8; 32]));
 
         let coinbase = build_bitcoin_coinbase_transaction(
             Version::TWO,
@@ -1036,7 +1065,7 @@ mod tests {
 
     #[test]
     fn test_split_coinbase2_separates_middle_and_locktime() {
-        let dummy_commitment_hash = hashes::sha256::Hash::from_byte_array([0xab_u8; 32]);
+        let dummy_commitment_hash = sha256::Hash::from_byte_array([0xab_u8; 32]);
         let coinbase = build_bitcoin_coinbase_transaction(
             Version::TWO,
             &[OutputPair {
@@ -1111,7 +1140,10 @@ mod tests {
 
         let error = split_coinbase2(&coinbase2, Some(&hash)).unwrap_err();
 
-        assert!(error.message.contains("nsecs push"));
+        assert_eq!(
+            error.message,
+            "coinbase2 does not start with the nsecs push and end with the commitment output and locktime"
+        );
     }
 
     #[test]
