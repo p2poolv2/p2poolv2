@@ -25,19 +25,9 @@ git clone --branch 2026-07-t5-draft https://github.com/fjahr/bitcoin.git
 cd bitcoin
 ```
 
-The PR still has a placeholder genesis, so patch `CTestNet5Params` in
-`src/kernel/chainparams.cpp` with the values from `curl -s
-https://lapis.erisian.com.au/chain.json | jq .genesis`:
-
-| field                 | value                                                                                |
-|-----------------------|--------------------------------------------------------------------------------------|
-| `consensus.powLimit`  | `0000000000000fffff0000000000000000000000000000000000000000000000`                   |
-| genesis message       | `2026-11-14 975744 0000000000000000000123e2681e2f82acdcb9430a15eec24cc85b400691d479` |
-| genesis output script | `CScript() << OP_RETURN << "95ebf76a02000000"_hex`                                   |
-| nTime, nNonce         | `1794632593`, `0x653d9131`                                                           |
-| nBits, nVersion       | `0x1a0fffff`, `0x2230c000`                                                           |
-| genesis hash          | `00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497`                   |
-| merkle root           | `8c5899b65c5b0834adb17af314e22a9bf067e7ed8144c37967b5ec56b5a6e28d`                   |
+The PR builds in the final testnet5 genesis
+(`00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497`), so
+no chainparams patch is needed.
 
 If you built a node for the rehearsal chain, start over with a fresh
 datadir.
