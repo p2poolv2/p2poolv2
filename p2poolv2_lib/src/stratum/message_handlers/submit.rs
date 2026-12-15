@@ -273,13 +273,17 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
 }
 
 /// Submit block to bitcoind using the shared RPC client.
+///
+/// Logs bitcoind's result on success, including "duplicate" and
+/// "inconclusive" acceptances, and the rejection reason on failure.
 pub async fn submit_block(block: &Block, bitcoindrpc_client: &BitcoindRpcClient) {
     tracing::info!(
         "Submitting block to bitcoind: {:?}",
         block.header.block_hash()
     );
     match bitcoindrpc_client.submit_block(block).await {
-        Ok(_) => info!("Block submitted successfully"),
+        Ok(None) => info!("Block submitted successfully"),
+        Ok(Some(result)) => info!("Block submitted successfully: {}", result),
         Err(e) => error!("Failed to submit block: {}", e),
     }
 }
