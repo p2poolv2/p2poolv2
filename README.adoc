@@ -106,7 +106,7 @@ p2poolv2_cli --help
 .. At the very least you need to provide the bitcoind rpc details under the `[bitcoinrpc]` section.
 .. Replace `[stratum] miner_address` with your own share chain address. The
 sample ships an unspendable placeholder, so shares mined against it are lost.
-. Run P2Poolv2 `p2poolv2 config.toml`
+. Run P2Poolv2 `p2poolv2 --config config.toml`
 . Point your miners to `<yourhost>:<your stratum port in config.toml>`
 . Decide where the share chain address comes from. Every share needs an owner
 on the share chain, and that owner is a different address, on a different
