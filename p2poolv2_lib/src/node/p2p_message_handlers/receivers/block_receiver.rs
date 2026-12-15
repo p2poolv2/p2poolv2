@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::node::request_response_handler::block_fetcher::{BlockFetcherEvent, BlockFetcherHandle};
+use crate::node::request_response_handler::block_fetcher::{
+    BlockFetcherEvent, BlockFetcherHandle, FETCH_BATCH_SIZE,
+};
 use crate::node::validation_worker::{ValidationEvent, ValidationSender};
 #[cfg(test)]
 #[mockall_double::double]
@@ -23,6 +25,22 @@ use tracing::{debug, error, info, warn};
 
 /// Channel capacity for block receiver events.
 const BLOCK_RECEIVER_CHANNEL_CAPACITY: usize = 8192;
+
+/// Maximum number of blocks buffered while waiting for their ancestors.
+///
+/// A block waits here while the body of its parent or of an uncle is not
+/// stored yet, which happens whenever bodies arrive out of order. The block
+/// fetcher loads one batch of `FETCH_BATCH_SIZE` blocks at a time, so that
+/// many honest blocks can be waiting behind the first block of a batch. The
+/// cap is sized against the batch for that reason: a slow first block does
+/// not evict the rest of its batch. A block evicted from this set is not
+/// stored, so its body is requested again the next time a share-headers
+/// reply triggers a block fetch (on a handshake, on an inventory or share
+/// block naming an unknown header, or on the periodic sync retry), because
+/// that fetch asks for every stored header whose body is missing. Each entry
+/// has already passed the size limit, so the set's memory is bounded by this
+/// cap times the maximum block size.
+const MAX_PENDING_BLOCKS: usize = FETCH_BATCH_SIZE;
 
 /// Events sent to the BlockReceiver actor.
 pub enum BlockReceiverEvent {
@@ -55,11 +73,15 @@ struct PendingBlock {
 /// Each block is processed in isolation against its parent's metadata
 /// from the store. When a block becomes ready and is committed, any
 /// previously-buffered descendants whose ancestry is now complete are
-/// driven to commit via an iterative descendant worklist.
+/// driven to commit via an iterative descendant worklist. The pending set
+/// is bounded by `MAX_PENDING_BLOCKS`, evicting the longest-waiting block.
 pub struct BlockReceiver {
     event_rx: BlockReceiverReceiver,
     /// Pending blocks indexed by their block hash.
     pending: HashMap<BlockHash, PendingBlock>,
+    /// Hashes in `pending`, oldest first, so the set can be bounded by
+    /// evicting the block that has waited longest.
+    pending_order: VecDeque<BlockHash>,
     /// Reverse index: ancestor_hash -> pending blocks that declared it
     /// as parent or uncle. Used to drive descendants when an ancestor
     /// reaches HeaderValid.
@@ -85,6 +107,7 @@ impl BlockReceiver {
         Self {
             event_rx,
             pending: HashMap::new(),
+            pending_order: VecDeque::with_capacity(MAX_PENDING_BLOCKS),
             descendants: HashMap::new(),
             share_validator,
             chain_store_handle,
@@ -101,9 +124,19 @@ impl BlockReceiver {
 
     /// Add a block to the pending set.
     /// Updates the descendants index for parent and uncles.
+    /// When the set already holds `MAX_PENDING_BLOCKS` blocks, the block that
+    /// has waited longest is evicted first; the new block's hash is appended
+    /// to `pending_order`.
     fn add_to_pending(&mut self, block_hash: BlockHash, share_block: ShareBlock) {
         if self.pending.contains_key(&block_hash) {
             return;
+        }
+
+        if self.pending.len() >= MAX_PENDING_BLOCKS
+            && let Some(oldest_hash) = self.pending_order.front().copied()
+        {
+            debug!("Pending set full, evicting block {oldest_hash}");
+            self.remove_from_pending(&oldest_hash);
         }
 
         let parent_hash = share_block.header.prev_share_blockhash;
@@ -122,12 +155,16 @@ impl BlockReceiver {
 
         self.pending
             .insert(block_hash, PendingBlock { share_block });
+        self.pending_order.push_back(block_hash);
     }
 
     /// Remove a block from the pending set and clean up its entries
-    /// in the descendants index.
+    /// in the descendants index. It also removes the hash from
+    /// `pending_order`.
     fn remove_from_pending(&mut self, block_hash: &BlockHash) -> Option<ShareBlock> {
         let pending_block = self.pending.remove(block_hash)?;
+
+        self.pending_order.retain(|hash| hash != block_hash);
 
         let parent_hash = pending_block.share_block.header.prev_share_blockhash;
         if !is_terminal_blockhash(&parent_hash)
@@ -304,7 +341,8 @@ impl BlockReceiver {
     /// Otherwise, if the block's direct parent and all uncles are at
     /// HeaderValid+, validate ASERT and uncles, persist, then drive any
     /// descendants buffered in pending. If the parent or uncles are
-    /// not yet ready, buffer in pending. The headers-first pipeline
+    /// not yet ready, buffer in pending (bounded, see
+    /// `MAX_PENDING_BLOCKS`). The headers-first pipeline
     /// will supply ancestors via header sync and block fetch.
     async fn process_share_block(
         &mut self,
@@ -557,6 +595,184 @@ mod tests {
         assert!(removed.is_some());
         assert!(!receiver.descendants.contains_key(&parent_hash));
         assert_eq!(receiver.pending_count(), 0);
+    }
+
+    /// The pending set is bounded: once it is full, the block that has
+    /// waited longest is evicted, so a stream of blocks naming parents that
+    /// never arrive cannot grow it without limit.
+    #[test]
+    fn test_add_to_pending_evicts_oldest_when_full() {
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _) = block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, _) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(MockDefaultShareValidator::default()),
+            ChainStoreHandle::default(),
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        let mut hashes = Vec::with_capacity(MAX_PENDING_BLOCKS + 1);
+        let mut parents = Vec::with_capacity(MAX_PENDING_BLOCKS + 1);
+        for index in 1..=MAX_PENDING_BLOCKS + 1 {
+            // Distinct parents, so every block has its own hash and its own
+            // descendants entry. Starts at 1: an all-zeros parent is the
+            // genesis sentinel, which add_to_pending does not index.
+            let mut parent_bytes = [0u8; 32];
+            parent_bytes[..4].copy_from_slice(&(index as u32).to_le_bytes());
+            let parent_hash = BlockHash::from_byte_array(parent_bytes);
+            let block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(parent_hash.to_string())
+                .nonce(0xe9695791)
+                .build();
+            let block_hash = block.block_hash();
+            hashes.push(block_hash);
+            parents.push(parent_hash);
+            receiver.add_to_pending(block_hash, block);
+        }
+
+        assert_eq!(receiver.pending_count(), MAX_PENDING_BLOCKS);
+        assert_eq!(receiver.pending_order.len(), MAX_PENDING_BLOCKS);
+        assert!(!receiver.pending.contains_key(&hashes[0]));
+        assert!(receiver.pending.contains_key(&hashes[MAX_PENDING_BLOCKS]));
+        assert_eq!(receiver.pending_order.front(), Some(&hashes[1]));
+        assert_eq!(
+            receiver.pending_order.back(),
+            Some(&hashes[MAX_PENDING_BLOCKS])
+        );
+
+        // The evicted block is gone from the descendants index too.
+        assert_eq!(receiver.descendants.len(), MAX_PENDING_BLOCKS);
+        assert!(!receiver.descendants.contains_key(&parents[0]));
+        assert!(
+            !receiver
+                .descendants
+                .values()
+                .any(|descendants| descendants.contains(&hashes[0]))
+        );
+    }
+
+    /// A whole fetch batch can be waiting behind its slow first block, so the
+    /// cap must hold one batch without evicting any of it.
+    #[test]
+    fn test_pending_holds_a_full_fetch_batch() {
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _) = block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, _) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(MockDefaultShareValidator::default()),
+            ChainStoreHandle::default(),
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        // Every block of a batch but the one being waited on can arrive
+        // first; a whole batch is added so the cap cannot drop below one
+        // batch. Distinct parents, so every block has its own hash. Starts at
+        // 1: an all-zeros parent is the genesis sentinel, which
+        // add_to_pending does not index.
+        let mut hashes = Vec::with_capacity(block_fetcher::FETCH_BATCH_SIZE);
+        for index in 1..=block_fetcher::FETCH_BATCH_SIZE {
+            let mut parent_bytes = [0u8; 32];
+            parent_bytes[..4].copy_from_slice(&(index as u32).to_le_bytes());
+            let block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(BlockHash::from_byte_array(parent_bytes).to_string())
+                .nonce(0xe9695791)
+                .build();
+            let block_hash = block.block_hash();
+            hashes.push(block_hash);
+            receiver.add_to_pending(block_hash, block);
+        }
+
+        assert_eq!(receiver.pending_count(), block_fetcher::FETCH_BATCH_SIZE);
+        assert_eq!(receiver.pending_order.len(), receiver.pending_count());
+        assert!(receiver.pending.contains_key(&hashes[0]));
+        assert_eq!(receiver.pending_order.front(), Some(&hashes[0]));
+    }
+
+    /// Re-adding a block that is already pending changes neither the count
+    /// nor the eviction order.
+    #[test]
+    fn test_add_to_pending_duplicate_keeps_order() {
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _) = block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, _) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(MockDefaultShareValidator::default()),
+            ChainStoreHandle::default(),
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        let first_parent = BlockHash::from_byte_array([0x11; 32]);
+        let first_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(first_parent.to_string())
+            .nonce(0xe9695791)
+            .build();
+        let first_hash = first_block.block_hash();
+
+        let second_parent = BlockHash::from_byte_array([0x22; 32]);
+        let second_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(second_parent.to_string())
+            .nonce(0xe9695792)
+            .build();
+        let second_hash = second_block.block_hash();
+
+        receiver.add_to_pending(first_hash, first_block.clone());
+        receiver.add_to_pending(second_hash, second_block);
+        receiver.add_to_pending(first_hash, first_block);
+
+        assert_eq!(receiver.pending_count(), 2);
+        assert_eq!(receiver.pending_order.len(), 2);
+        assert_eq!(receiver.pending_order.front(), Some(&first_hash));
+        assert_eq!(receiver.pending_order.back(), Some(&second_hash));
+        assert_eq!(
+            receiver.descendants.get(&first_parent).unwrap(),
+            &[first_hash]
+        );
+    }
+
+    /// Removing a block from the pending set also drops it from the
+    /// eviction order, so the order never holds stale hashes and never
+    /// grows past the pending set.
+    #[test]
+    fn test_remove_from_pending_removes_from_order() {
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _) = block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, _) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(MockDefaultShareValidator::default()),
+            ChainStoreHandle::default(),
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        let first_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(BlockHash::from_byte_array([0x33; 32]).to_string())
+            .nonce(0xe9695791)
+            .build();
+        let first_hash = first_block.block_hash();
+
+        let second_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(BlockHash::from_byte_array([0x44; 32]).to_string())
+            .nonce(0xe9695792)
+            .build();
+        let second_hash = second_block.block_hash();
+
+        receiver.add_to_pending(first_hash, first_block);
+        receiver.add_to_pending(second_hash, second_block);
+
+        let removed = receiver.remove_from_pending(&first_hash);
+        assert!(removed.is_some());
+
+        assert_eq!(receiver.pending_count(), 1);
+        assert_eq!(receiver.pending_order.len(), receiver.pending_count());
+        assert!(!receiver.pending_order.contains(&first_hash));
+        assert_eq!(receiver.pending_order.front(), Some(&second_hash));
     }
 
     #[test]
@@ -1069,8 +1285,10 @@ mod tests {
         );
     }
 
-    /// The receiver itself does not bound the pending buffer: every block
-    /// naming a parent that never arrives takes a slot it never releases.
+    /// The receiver bounds the pending buffer at `MAX_PENDING_BLOCKS` and
+    /// evicts the oldest entry when it is full. Below that bound, every block
+    /// naming a parent that never arrives still takes a slot until it is
+    /// evicted.
     ///
     /// That is safe only because the admission gate in `handle_share_block`
     /// now runs `validate_coinbase_proof`, which binds the share fields --
@@ -1078,7 +1296,8 @@ mod tests {
     /// work. A bitcoin header replayed under another parent fails there, so
     /// each block reaching this buffer costs a share's worth of real work.
     /// This test drives the receiver directly, below that gate, to pin the
-    /// receiver's half: it buffers whatever it is given.
+    /// receiver's half: it buffers whatever it is given. Its `REPLAYS` stays
+    /// within `MAX_PENDING_BLOCKS`, so every replay is buffered.
     #[tokio::test]
     async fn test_replayed_header_under_distinct_parents_fills_pending() {
         const REPLAYS: u8 = 32;
