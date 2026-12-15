@@ -6,13 +6,16 @@ store to `main`, and alerts on failures and performance drift. The
 target is a Linux box with a synced testnet5 bitcoind, where an
 ansible role installs it and a systemd timer runs it nightly.
 
-Status: preflight only. The runner, history, alerts and trend page
+Status: preflight and runner. History, alerts and the trend page
 follow.
 
 ## Requirements
 
-- Linux with systemd, bash, `flock` (util-linux), git, python3 3.11
-  or newer. Standard library only, nothing to pip install.
+- Linux with systemd, bash, `flock` and `ip` (util-linux, iproute2),
+  git, python3 3.11 or newer. Standard library only, nothing to pip
+  install.
+- rustup or cargo on the PATH, plus the RocksDB build dependencies
+  (clang, cmake); `rust-toolchain.toml` picks the toolchain.
 - A synced testnet5 bitcoind, kept running outside this suite, with
   RPC and `zmqpubhashblock` on localhost (see `docs/testnet5.md`).
 
@@ -39,6 +42,13 @@ default:
 | `NIGHTLY_API_PORT` | `46897` |
 | `NIGHTLY_MIN_FREE_GB` | `20` |
 | `PRODUCTION_UNIT` | empty, e.g. `p2poolv2@testnet5.service` |
+| `P2POOLV2_SOURCE_REPO` | `https://github.com/p2poolv2/p2poolv2.git` |
+| `NIGHTLY_BOOTSTRAP_ADDRESS` | testnet address from `config.sample.toml` |
+| `NIGHTLY_BLOCKED_IPS` | empty; space separated, e.g. the public IP |
+| `NIGHTLY_SYNC_TIMEOUT_SECONDS` | `3600` per sync run |
+| `NIGHTLY_POLL_INTERVAL_SECONDS` | `10` |
+| `NIGHTLY_BUILD_TIMEOUT_SECONDS` | `5400` per build |
+| `NIGHTLY_KEEP_RUN_DAYS` | `30` |
 
 The nightly ports stay clear of the P2Poolv2 defaults and of a
 production testnet5 instance on the same host.
@@ -46,15 +56,61 @@ production testnet5 instance on the same host.
 ## Running by hand
 
 ```sh
-scripts/nightly-sync/run.sh preflight
+scripts/nightly-sync/run.sh preflight   # checks only
+scripts/nightly-sync/run.sh             # the whole nightly suite
 ```
 
-Each run gets `runs/<UTC timestamp>/` under the state dir with
-`run.log` and `preflight.json`. A lock file in the state dir stops
-runs from overlapping.
+Exit codes: 0 ok, 1 regression, 2 infrastructure failure (preflight
+or fetching the source), 3 bad env file or settings, 4 another run
+holds the lock.
 
-Exit codes: 0 ok, 2 infrastructure failure (preflight), 3 bad env
-file or settings, 4 another run holds the lock.
+## What a run does
+
+1. Preflight (below).
+2. Clone or fetch the repo into `<state>/src`, a checkout used only
+   by this suite. Pick the highest `v<major>.<minor>.<patch>` tag
+   (no `-rc`) and `origin/main`.
+3. Build `p2poolv2` and `verify_chain` for each, sharing
+   `<state>/target`. Binaries are kept in `<state>/builds/<commit>/`,
+   so an unchanged commit is not rebuilt.
+4. Sync three times, one after another:
+   - `release`: the release on a fresh store;
+   - `main`: main on a fresh store;
+   - `upgrade`: main on the store the release run left, which runs
+     any store migrations main adds and catches up the shares mined
+     since. Skipped if the release run failed.
+5. Write `summary.json`.
+
+Each sync writes a config with this host's addresses plus
+`NIGHTLY_BLOCKED_IPS` in `blocked_ips`, so the node syncs from public
+peers only, never from a production node on the same host. It polls
+the local and reference `/chain_info` and the local `/peers` every
+poll interval. The run is done when the local confirmed tip equals
+the reference tip of this poll or the previous one, and the local
+candidate equals the confirmed tip. Then the node gets SIGTERM and
+`verify_chain` checks the store.
+
+Verdicts, the first failure wins: `crashed` (exited before syncing),
+`timeout`, `diverged` (reached the reference height on another tip),
+`shutdown_hung` (no exit 120s after SIGTERM), `bad_exit`, `panic` (in
+the node log), `not_isolated` (connected to a peer on this host),
+`verify_chain_failed`. Also `build_failed` and `skipped`.
+
+## Files
+
+```
+<state>/runs/<UTC timestamp>/
+  run.log  preflight.json  summary.json  build-release.log  build-main.log
+  release/ main/ upgrade/
+    config.toml (0600)  node.log  timeline.csv  verify_chain.log
+    result.json  store.db/ (release and main only)  stats/
+```
+
+`timeline.csv` records heights and peer counts each poll, never peer
+addresses. `result.json` holds the phase times (first peer, headers
+caught up, synced), shares per second, peak RSS, CPU time, store size,
+log error counts and the verdict. Stores of earlier runs are deleted
+at the start of each run; whole runs after `NIGHTLY_KEEP_RUN_DAYS`.
 
 ## Preflight checks
 
@@ -76,6 +132,12 @@ P2Poolv2 regression. Info checks never fail the run.
 
 (*) A bitcoind without the `getzmqnotifications` RPC is checked by a
 TCP connect to the endpoint instead.
+
+## Limits
+
+- The node has no metric for shares rejected during sync, so only
+  log `ERROR` lines are counted. They are recorded, not failed on:
+  public peers make some errors normal.
 
 ## Tests
 

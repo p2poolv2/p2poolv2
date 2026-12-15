@@ -37,6 +37,13 @@ class Settings:
     api_port: int
     minimum_free_gigabytes: int
     production_unit: str
+    source_repo: str
+    bootstrap_address: str
+    extra_blocked_ips: tuple[str, ...]
+    sync_timeout_seconds: int
+    poll_interval_seconds: int
+    build_timeout_seconds: int
+    keep_run_days: int
 
 
 def _required(environment: dict[str, str], name: str) -> str:
@@ -98,4 +105,17 @@ def load_settings(environment: dict[str, str] | None = None) -> Settings:
         api_port=_port(environment, "NIGHTLY_API_PORT", 46897),
         minimum_free_gigabytes=_integer(environment, "NIGHTLY_MIN_FREE_GB", 20),
         production_unit=environment.get("PRODUCTION_UNIT", ""),
+        source_repo=environment.get(
+            "P2POOLV2_SOURCE_REPO", "https://github.com/p2poolv2/p2poolv2.git"
+        ),
+        # Pays nothing: the nightly node has no miners. Same address as
+        # config.sample.toml.
+        bootstrap_address=environment.get(
+            "NIGHTLY_BOOTSTRAP_ADDRESS", "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
+        ),
+        extra_blocked_ips=tuple(environment.get("NIGHTLY_BLOCKED_IPS", "").split()),
+        sync_timeout_seconds=_integer(environment, "NIGHTLY_SYNC_TIMEOUT_SECONDS", 3600),
+        poll_interval_seconds=_integer(environment, "NIGHTLY_POLL_INTERVAL_SECONDS", 10),
+        build_timeout_seconds=_integer(environment, "NIGHTLY_BUILD_TIMEOUT_SECONDS", 5400),
+        keep_run_days=_integer(environment, "NIGHTLY_KEEP_RUN_DAYS", 30),
     )

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point for the nightly testnet5 sync suite (systemd timer or by hand).
 #
-#   run.sh [command]     command defaults to preflight while the suite is built
+#   run.sh [preflight|run]     defaults to run, the whole nightly suite
 #
 # Takes a lock so runs never overlap, loads the 0600 env file, makes a
 # per-run directory and hands over to the Python package.
@@ -10,7 +10,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 env_file="${NIGHTLY_ENV_FILE:-$HOME/.config/p2poolv2-nightly/env}"
 state_dir="${NIGHTLY_STATE_DIR:-$HOME/.local/state/p2poolv2-nightly}"
-command="${1:-preflight}"
+command="${1:-run}"
 
 if [[ ! -f "$env_file" ]]; then
     echo "env file $env_file not found; see scripts/nightly-sync/README.md" >&2
@@ -39,5 +39,5 @@ run_dir="$state_dir/runs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$run_dir"
 
 cd "$script_dir"
-python3 -m nightly_sync "$command" --run-dir "$run_dir" 2>&1 | tee "$run_dir/run.log"
+python3 -u -m nightly_sync "$command" --run-dir "$run_dir" 2>&1 | tee "$run_dir/run.log"
 exit "${PIPESTATUS[0]}"
