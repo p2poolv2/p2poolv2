@@ -209,20 +209,20 @@ p2poolv2_cli --db-path /path/to/store.db shares --num 20 --dot | dot -Tsvg -o sh
 
 Commands output JSON by default. When `--dot` is used, output is
 Graphviz DOT instead. Use `jq` to extract fields or build tables from
-JSON output.
+JSON output. The share examples below use API mode.
 
-### Shares as a tab-separated table
+### Share headers as a tab-separated table
 
 ```sh
 p2poolv2_cli shares --num 5 \
-| jq -r '.shares[] | [.height, .blockhash[:8], .miner_pubkey[:8], .difficulty] | @tsv'
+  | jq -r '.headers[] | [.prev_share_blockhash[:8], .miner_address, .bits, .time] | @tsv'
 ```
 
-### Shares table with column headers
+### Share headers table with column headers
 
 ```sh
 p2poolv2_cli shares --num 5 \
-  | jq -r '["Height","Hash","Miner","Difficulty"], (.shares[] | [.height, .blockhash[:8], .miner_pubkey[:8], .difficulty]) | @tsv' \
+  | jq -r '["Previous","Miner","Bits","Time"], (.headers[] | [.prev_share_blockhash[:8], .miner_address, .bits, .time]) | @tsv' \
   | column -t
 ```
 
