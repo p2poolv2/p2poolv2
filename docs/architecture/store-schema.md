@@ -113,7 +113,7 @@ for it and only the `h:` keys use it.
 | Key                                  | Value                         | Notes |
 |--------------------------------------|-------------------------------|-------|
 | `h:` + `height` (4 bytes BE)         | `Vec<BlockHash>` (serialized) | Every block at that height, forks and uncles included. Kept forever |
-| `height` (4 bytes BE) + `:c`         | `blockhash` (32 bytes)        | Candidate chain entry. Deleted by the pruner below the prune target |
+| `height` (4 bytes BE) + `:c`         | `blockhash` (32 bytes)        | Candidate chain entry. A block's `BlockMetadata` membership is `Candidate` exactly when this entry holds it, unless the block is confirmed. Deleted by the pruner below the prune target |
 | `height` (4 bytes BE) + `:f`         | `blockhash` (32 bytes)        | Confirmed chain entry. Kept forever |
 
 ---
