@@ -87,13 +87,17 @@ def update_source(state_dir: Path, source_repo: str) -> Path:
 
 
 def resolve_targets(
-    source_dir: Path, head_ref: str
+    source_dir: Path, head_ref: str, local_checkout: Path | None
 ) -> tuple[tuple[str, str], tuple[str, str]]:
     """Return (label, commit) for the latest release tag and for head_ref.
 
     head_ref is a branch on origin (main by default, or a fix branch to
     check before it merges) or a commit; a branch name is resolved on
     origin so the fetched tip is built, never a stale local branch.
+
+    With local_checkout, head_ref is instead a branch (or HEAD) of that
+    checkout, fetched into the suite's clone so unpushed commits can be
+    checked; its label is local:<ref>.
     """
     if head_ref.startswith("-"):
         raise BuildError(f"ref {head_ref!r} must not start with '-'")
@@ -101,7 +105,31 @@ def resolve_targets(
     if release_tag is None:
         raise BuildError("no v<semver> release tag found")
     release_commit = _git(source_dir, "rev-parse", f"{release_tag}^{{commit}}")
-    return (release_tag, release_commit), (head_ref, _resolve_ref(source_dir, head_ref))
+    if local_checkout is None:
+        head_target = (head_ref, _resolve_ref(source_dir, head_ref))
+    else:
+        head_target = (
+            f"local:{head_ref}",
+            _fetch_local_ref(source_dir, local_checkout, head_ref),
+        )
+    return (release_tag, release_commit), head_target
+
+
+def checkout_root(path: Path) -> Path:
+    """Top of the git checkout (or worktree) containing path."""
+    return Path(_git(path, "rev-parse", "--show-toplevel"))
+
+
+def has_uncommitted_changes(checkout: Path) -> bool:
+    """True if tracked files differ from HEAD; those changes are not built."""
+    return _git(checkout, "status", "--porcelain", "--untracked-files=no") != ""
+
+
+def _fetch_local_ref(source_dir: Path, checkout: Path, ref: str) -> str:
+    """Fetch ref from a local checkout into the suite's clone; return its commit."""
+    local_name = f"refs/nightly-local/{ref}"
+    _git(source_dir, "fetch", "--quiet", "--no-tags", str(checkout), f"+{ref}:{local_name}")
+    return _git(source_dir, "rev-parse", f"{local_name}^{{commit}}")
 
 
 def _resolve_ref(source_dir: Path, ref: str) -> str:

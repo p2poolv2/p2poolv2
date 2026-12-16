@@ -2,7 +2,8 @@
 
 Commands: preflight (checks only) and run (the whole nightly suite).
 `run --ref BRANCH` builds that branch (or commit) on origin for the main
-and upgrade runs instead of main.
+and upgrade runs instead of main; add --local to take BRANCH from the
+checkout this script lives in, unpushed commits included.
 Exit codes: 0 ok, 1 regression, 2 infrastructure failure, 3 bad settings.
 """
 
@@ -12,6 +13,7 @@ import sys
 from pathlib import Path
 from types import FrameType
 
+from nightly_sync.build import BuildError, checkout_root
 from nightly_sync.nightly import EXIT_INFRA_FAILURE, EXIT_OK, preflight_step, run_nightly
 from nightly_sync.settings import SettingsError, load_settings
 
@@ -26,6 +28,11 @@ def _parse_arguments() -> argparse.Namespace:
         "--ref",
         default="main",
         help="branch on origin or commit for the main and upgrade runs (default main)",
+    )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="take --ref from this script's own checkout instead of origin",
     )
     return parser.parse_args()
 
@@ -48,7 +55,14 @@ def main() -> int:
     if arguments.command == "preflight":
         passed = preflight_step(settings, arguments.run_dir) is not None
         return EXIT_OK if passed else EXIT_INFRA_FAILURE
-    return run_nightly(settings, arguments.run_dir, arguments.ref)
+    local_checkout = None
+    if arguments.local:
+        try:
+            local_checkout = checkout_root(Path(__file__).resolve().parent)
+        except BuildError as error:
+            print(f"--local: {error}", file=sys.stderr)
+            return EXIT_BAD_SETTINGS
+    return run_nightly(settings, arguments.run_dir, arguments.ref, local_checkout)
 
 
 if __name__ == "__main__":

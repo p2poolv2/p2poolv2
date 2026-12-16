@@ -14,7 +14,14 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from nightly_sync.build import Build, BuildError, build_commit, resolve_targets, update_source
+from nightly_sync.build import (
+    Build,
+    BuildError,
+    build_commit,
+    has_uncommitted_changes,
+    resolve_targets,
+    update_source,
+)
 from nightly_sync.node_config import blocked_addresses, host_addresses
 from nightly_sync.preflight import (
     CheckResult,
@@ -138,12 +145,16 @@ def preflight_step(settings: Settings, run_dir: Path) -> list[CheckResult] | Non
     return results
 
 
-def run_nightly(settings: Settings, run_dir: Path, head_ref: str) -> int:
+def run_nightly(
+    settings: Settings, run_dir: Path, head_ref: str, local_checkout: Path | None
+) -> int:
     """Run the whole suite and return the process exit code.
 
     head_ref is what the main and upgrade runs build: main for the
     nightly, or a branch to check by hand before it merges. Its name is
-    the label in each result, so history can tell the two apart.
+    the label in each result, so history can tell the two apart. With
+    local_checkout, head_ref comes from that checkout, unpushed commits
+    included, and is labelled local:<ref>.
     """
     preflight_results = preflight_step(settings, run_dir)
     if preflight_results is None:
@@ -151,10 +162,12 @@ def run_nightly(settings: Settings, run_dir: Path, head_ref: str) -> int:
     prune_old_runs(run_dir.parent, run_dir, settings.keep_run_days)
     try:
         source_dir = update_source(settings.state_dir, settings.source_repo)
-        release_target, main_target = resolve_targets(source_dir, head_ref)
+        release_target, main_target = resolve_targets(source_dir, head_ref, local_checkout)
     except BuildError as error:
         print(f"fetching source failed: {error}")
         return EXIT_INFRA_FAILURE
+    if local_checkout is not None and has_uncommitted_changes(local_checkout):
+        print(f"warning: {local_checkout} has uncommitted changes; only commits are built")
     print(
         f"release {release_target[0]} {release_target[1]}, "
         f"main run on {main_target[0]} {main_target[1]}",

@@ -64,6 +64,7 @@ fails a nightly port in that range unless it is listed in
 scripts/nightly-sync/run.sh preflight   # checks only
 scripts/nightly-sync/run.sh             # the whole nightly suite
 scripts/nightly-sync/run.sh run --ref fix-branch
+scripts/nightly-sync/run.sh run --local --ref fix-branch
 ```
 
 `--ref` checks a branch before it merges: the main and upgrade runs
@@ -71,6 +72,12 @@ build `origin/<ref>` (a branch pushed to `P2POOLV2_SOURCE_REPO`, or a
 commit) instead of `origin/main`. The release run is unchanged. The
 run kind stays `main`, and each result's `label` names the ref, so a
 branch run is never mistaken for a main run.
+
+`--local` takes the ref from the checkout `run.sh` lives in instead,
+so a branch can be checked before it is pushed. `--ref` is then a
+local branch name or `HEAD`. Only commits are built, never
+uncommitted changes; the run warns when the checkout has any. The
+label is `local:<ref>`.
 
 Exit codes: 0 ok, 1 regression, 2 infrastructure failure (preflight
 or fetching the source), 3 bad env file or settings, 4 another run

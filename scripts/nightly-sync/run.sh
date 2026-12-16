@@ -3,6 +3,7 @@
 #
 #   run.sh [preflight|run]     defaults to run, the whole nightly suite
 #   run.sh run --ref BRANCH    main and upgrade runs use BRANCH, not main
+#   run.sh run --local --ref BRANCH   BRANCH from this checkout, unpushed ok
 #
 # Takes a lock so runs never overlap, loads the 0600 env file, makes a
 # per-run directory and hands over to the Python package.
