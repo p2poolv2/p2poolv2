@@ -185,10 +185,13 @@ class ScanLinesTest(unittest.TestCase):
             "2026-12-15T02:00:01Z  INFO p2poolv2: Running on testnet5 network\n",
             "2026-12-15T02:00:02Z  INFO store: Store migrated to schema version 3\n",
             "2026-12-15T02:00:03Z ERROR node: Failed to dial 198.51.100.4:56886\n",
+            "2026-12-15T02:00:04Z ERROR p2poolv2_lib::node: Failed to connect to peer: "
+            "Some(PeerId(..)), error: Failed to negotiate transport protocol(s)\n",
             "thread 'tokio-runtime-worker' panicked at p2poolv2_lib/src/node/actor.rs:10:5\n",
         ]
         summary = scan_lines(lines)
         self.assertEqual(summary.error_count, 1)
+        self.assertEqual(summary.dial_failure_count, 1)
         self.assertEqual(summary.panic_count, 1)
         self.assertEqual(summary.migrated_to_versions, [3])
         self.assertEqual(len(summary.sample_errors), 2)

@@ -144,6 +144,7 @@ class SyncResult:
     cpu_system_seconds: float | None = None
     store_bytes: int | None = None
     log_error_count: int = 0
+    log_dial_failure_count: int = 0
     log_panic_count: int = 0
     log_sample_errors: list[str] = field(default_factory=list)
     migrated_to_versions: list[int] = field(default_factory=list)
@@ -337,6 +338,7 @@ def _judge(
         result.fail(BAD_EXIT, f"exit status {result.exit_status} after SIGTERM")
     log_summary = scan_log(run_dir / "node.log")
     result.log_error_count = log_summary.error_count
+    result.log_dial_failure_count = log_summary.dial_failure_count
     result.log_panic_count = log_summary.panic_count
     result.log_sample_errors = log_summary.sample_errors
     result.migrated_to_versions = log_summary.migrated_to_versions

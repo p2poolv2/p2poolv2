@@ -6,8 +6,8 @@ store to `main`, and alerts on failures and performance drift. The
 target is a Linux box with a synced testnet5 bitcoind, where an
 ansible role installs it and a systemd timer runs it nightly.
 
-Status: preflight and runner. History, alerts and the trend page
-follow.
+Status: preflight, runner, history and findings. Matrix alerts and
+the trend page follow.
 
 ## Requirements
 
@@ -98,7 +98,9 @@ holds the lock.
    - `upgrade`: main on the store the release run left, which runs
      any store migrations main adds and catches up the shares mined
      since. Skipped if the release run failed.
-5. Write `summary.json`.
+5. Write `summary.json`, judge the night against the history
+   (`findings.json`), then append tonight's records to
+   `<state>/history.json`.
 
 Each sync writes a config with this host's addresses plus
 `NIGHTLY_BLOCKED_IPS` in `blocked_ips`, so the node syncs from public
@@ -118,8 +120,10 @@ the node log), `not_isolated` (connected to a peer on this host),
 ## Files
 
 ```
+<state>/history.json   one record per sync run, plus infra nights
 <state>/runs/<UTC timestamp>/
-  run.log  preflight.json  summary.json  build-release.log  build-main.log
+  run.log  preflight.json  summary.json  findings.json
+  build-release.log  build-main.log
   release/ main/ upgrade/
     config.toml (0600)  node.log  timeline.csv  verify_chain.log
     result.json  store.db/ (release and main only)  stats/
@@ -153,11 +157,47 @@ P2Poolv2 regression. Info checks never fail the run.
 (*) A bitcoind without the `getzmqnotifications` RPC is checked by a
 TCP connect to the endpoint instead.
 
+## History and findings
+
+Each sync run adds a record to `history.json`: run, kind, label,
+commit, verdict, phase times, shares per second, peak RSS, CPU time,
+store size, log counts and the bitcoind version. A night that never
+reaches the syncs (preflight or fetch failure) adds one `infra`
+record, so gaps in the trend are explained. The file is rewritten
+through a temp file and a rename.
+
+`findings.json` lists what the night found, most severe first:
+
+| Severity | When |
+|---|---|
+| `critical` | a run diverged from the reference chain |
+| `alert` | a run failed; infra failed; a performance check breached two nights in a row |
+| `warn` | a performance check breached for the first night; other `ERROR` lines |
+| `info` | a kind is healthy again after a failure or breach |
+
+Performance is judged by shares per second, which does not grow with
+the chain the way wall time does:
+
+- trend: below the median minus 3 MAD of the last 14 passing runs of
+  the same kind, once 7 exist (release and main);
+- main vs release: main more than 25% slower than the same night's
+  release. Both meet the same public peers, so this is the primary
+  regression signal.
+
+Failed outbound dials (`Failed to connect to peer`) are counted as
+`log_dial_failure_count`, apart from `log_error_count`: they are
+normal churn on a public network. Any other `ERROR` line is a warning.
+
+Runs with `--ref` or `--local` are recorded and checked against
+main's baseline, but only runs of `main` itself form that baseline.
+
 ## Limits
 
 - The node has no metric for shares rejected during sync, so only
-  log `ERROR` lines are counted. They are recorded, not failed on:
-  public peers make some errors normal.
+  log `ERROR` lines are counted. They warn, never fail a run.
+- The node logs failed outbound dials at `ERROR`, with the peer's
+  address. Until that changes, they are only counted, and the sample
+  error lines in `result.json` have IPv4 addresses redacted.
 
 ## Tests
 

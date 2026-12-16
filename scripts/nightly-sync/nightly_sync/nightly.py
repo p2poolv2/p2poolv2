@@ -13,6 +13,7 @@ import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from nightly_sync.build import (
     Build,
@@ -22,8 +23,16 @@ from nightly_sync.build import (
     resolve_targets,
     update_source,
 )
+from nightly_sync.history import (
+    append_history,
+    bitcoind_version,
+    infra_record,
+    load_history,
+    sync_record,
+)
 from nightly_sync.node_config import blocked_addresses, host_addresses
 from nightly_sync.preflight import (
+    FAIL,
     CheckResult,
     format_results,
     preflight_failed,
@@ -31,6 +40,7 @@ from nightly_sync.preflight import (
     write_results,
 )
 from nightly_sync.settings import Settings
+from nightly_sync.stats import evaluate
 from nightly_sync.sync import PASS, SyncResult, run_sync
 
 EXIT_OK = 0
@@ -127,21 +137,40 @@ def _upgrade(
 
 
 def format_summary(results: list[SyncResult]) -> str:
+    """One line per run; the label goes last, as a branch name can be long."""
     return "\n".join(
-        f"{result.kind:8} {result.label:10} {result.commit[:12]:12} {result.verdict:20} "
-        f"synced {result.synced_seconds}s {result.shares_per_second} shares/s"
+        f"{result.kind:8} {result.commit[:12]:12} {result.verdict:20} "
+        f"synced {result.synced_seconds}s {result.shares_per_second} shares/s  {result.label}"
         for result in results
     )
 
 
-def preflight_step(settings: Settings, run_dir: Path) -> list[CheckResult] | None:
-    """Run preflight, save and print it; None when it failed."""
+def record_and_evaluate(
+    settings: Settings, run_dir: Path, records: list[dict[str, Any]]
+) -> None:
+    """Judge tonight's records against history, write findings.json, then
+    append the records to history (after judging, so tonight is never
+    its own baseline)."""
+    findings = evaluate(records, load_history(settings.state_dir))
+    findings_json = {"run": run_dir.name, "findings": [finding.to_dict() for finding in findings]}
+    (run_dir / "findings.json").write_text(json.dumps(findings_json, indent=2) + "\n")
+    append_history(settings.state_dir, records)
+    for finding in findings:
+        print(f"{finding.severity.upper():8} {finding.kind:8} {finding.check}: {finding.detail}")
+
+
+def _record_infra_failure(settings: Settings, run_dir: Path, failures: list[str]) -> int:
+    record_and_evaluate(settings, run_dir, [infra_record(run_dir.name, _now(), failures)])
+    return EXIT_INFRA_FAILURE
+
+
+def preflight_step(settings: Settings, run_dir: Path) -> list[CheckResult]:
+    """Run preflight, save and print it, and return every result."""
     results = run_preflight(settings)
     write_results(results, run_dir / "preflight.json")
     print(format_results(results), flush=True)
     if preflight_failed(results):
         print("preflight failed: infrastructure problem, not a regression")
-        return None
     return results
 
 
@@ -157,15 +186,20 @@ def run_nightly(
     included, and is labelled local:<ref>.
     """
     preflight_results = preflight_step(settings, run_dir)
-    if preflight_results is None:
-        return EXIT_INFRA_FAILURE
+    if preflight_failed(preflight_results):
+        failed = [
+            f"{result.name}: {result.detail}"
+            for result in preflight_results
+            if result.status == FAIL
+        ]
+        return _record_infra_failure(settings, run_dir, failed)
     prune_old_runs(run_dir.parent, run_dir, settings.keep_run_days)
     try:
         source_dir = update_source(settings.state_dir, settings.source_repo)
         release_target, main_target = resolve_targets(source_dir, head_ref, local_checkout)
     except BuildError as error:
         print(f"fetching source failed: {error}")
-        return EXIT_INFRA_FAILURE
+        return _record_infra_failure(settings, run_dir, [f"fetching source: {error}"])
     if local_checkout is not None and has_uncommitted_changes(local_checkout):
         print(f"warning: {local_checkout} has uncommitted changes; only commits are built")
     print(
@@ -194,5 +228,11 @@ def run_nightly(
         "results": [asdict(result) for result in results],
     }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    bitcoind = bitcoind_version(preflight_results)
+    record_and_evaluate(
+        settings,
+        run_dir,
+        [sync_record(run_dir.name, summary["finished_at"], result, bitcoind) for result in results],
+    )
     regressions = [result for result in results if result.verdict not in (PASS, SKIPPED)]
     return EXIT_REGRESSION if regressions else EXIT_OK

@@ -15,6 +15,7 @@ from types import FrameType
 
 from nightly_sync.build import BuildError, checkout_root
 from nightly_sync.nightly import EXIT_INFRA_FAILURE, EXIT_OK, preflight_step, run_nightly
+from nightly_sync.preflight import preflight_failed
 from nightly_sync.settings import SettingsError, load_settings
 
 EXIT_BAD_SETTINGS = 3
@@ -53,8 +54,8 @@ def main() -> int:
         print(f"settings: {error}", file=sys.stderr)
         return EXIT_BAD_SETTINGS
     if arguments.command == "preflight":
-        passed = preflight_step(settings, arguments.run_dir) is not None
-        return EXIT_OK if passed else EXIT_INFRA_FAILURE
+        results = preflight_step(settings, arguments.run_dir)
+        return EXIT_INFRA_FAILURE if preflight_failed(results) else EXIT_OK
     local_checkout = None
     if arguments.local:
         try:
