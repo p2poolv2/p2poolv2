@@ -240,9 +240,9 @@ impl BlockReceiver {
     }
 
     /// Checks a block must pass before it is stored: ASERT difficulty and
-    /// the uncle rules. Storing organises the header, which credits its
-    /// uncles' work to chain work, so uncles are checked here rather than
-    /// only during full validation.
+    /// the uncle rules. Storing organises the header, which may make it a
+    /// candidate, so uncles are checked here rather than only during full
+    /// validation.
     fn validate_before_store(
         &self,
         share_block: &ShareBlock,
@@ -1325,9 +1325,9 @@ mod tests {
         assert_eq!(receiver.pending_count(), 0);
     }
 
-    /// Storing a block organises its header, which credits its uncles' work to
-    /// chain work, so a block whose uncles break a consensus rule is dropped
-    /// before it is stored.
+    /// Storing a block organises its header, which may make it a candidate, so
+    /// a block whose uncles break a consensus rule is dropped before it is
+    /// stored.
     #[tokio::test]
     async fn test_process_share_block_invalid_uncles_dropped() {
         let parent_hash = BlockHash::from_byte_array([0xab; 32]);
