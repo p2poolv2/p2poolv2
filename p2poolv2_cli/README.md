@@ -233,11 +233,12 @@ p2poolv2_cli share --height 42 \
   | jq -r '.[0].uncles[]'
 ```
 
-### Filter shares by miner pubkey
+### Filter share headers by miner address
 
 ```sh
+MINER_ADDRESS='tp2pool1p...'
 p2poolv2_cli shares --num 100 \
-  | jq '.shares[] | select(.miner_pubkey | startswith("02aabb"))'
+  | jq --arg miner "$MINER_ADDRESS" '.headers[] | select(.miner_address == $miner)'
 ```
 
 ### Candidate heights only
