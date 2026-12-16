@@ -37,9 +37,9 @@ default:
 | `BITCOIND_PINNED_COMMIT` | empty: report the branch head only |
 | `REFERENCE_URL` | `https://testnet5.p2poolv2.org` |
 | `NIGHTLY_STATE_DIR` | `~/.local/state/p2poolv2-nightly` |
-| `NIGHTLY_P2P_PORT` | `57886` |
+| `NIGHTLY_P2P_PORT` | `26886` |
 | `NIGHTLY_STRATUM_PORT` | `3343` |
-| `NIGHTLY_API_PORT` | `46897` |
+| `NIGHTLY_API_PORT` | `26897` |
 | `NIGHTLY_MIN_FREE_GB` | `20` |
 | `PRODUCTION_UNIT` | empty, e.g. `p2poolv2@testnet5.service` |
 | `P2POOLV2_SOURCE_REPO` | `https://github.com/p2poolv2/p2poolv2.git` |
@@ -51,7 +51,12 @@ default:
 | `NIGHTLY_KEEP_RUN_DAYS` | `30` |
 
 The nightly ports stay clear of the P2Poolv2 defaults and of a
-production testnet5 instance on the same host.
+production testnet5 instance on the same host. They also sit below
+the kernel's ephemeral range (`net.ipv4.ip_local_port_range`, usually
+32768-60999): any outgoing connection on the host can be given a port
+in that range, which then makes the node's listen fail. Preflight
+fails a nightly port in that range unless it is listed in
+`net.ipv4.ip_local_reserved_ports`.
 
 ## Running by hand
 
@@ -133,6 +138,7 @@ P2Poolv2 regression. Info checks never fail the run.
 | `bitcoind_version` | info: bitcoind build, for the history |
 | `reference_node` | unreachable, wrong share genesis, or no tip |
 | `port_*` | a nightly port is taken |
+| `ephemeral_ports` | a nightly port is in the unreserved ephemeral range |
 | `free_space` | state dir has less than `NIGHTLY_MIN_FREE_GB` |
 | `bitcoind_pin` | info: testnet5 bitcoind branch moved |
 | `production_unit` | info: state of the host's production node |

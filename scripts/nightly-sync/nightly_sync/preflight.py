@@ -163,6 +163,42 @@ def evaluate_free_space(free_bytes: int, minimum_gigabytes: int) -> CheckResult:
     return CheckResult("free_space", PASS, f"{free_gigabytes} GiB free")
 
 
+def parse_reserved_ports(text: str) -> set[int]:
+    """Parse net.ipv4.ip_local_reserved_ports: "8080,9000-9002" or empty."""
+    reserved: set[int] = set()
+    for part in text.replace("\n", "").split(","):
+        if "-" in part:
+            low, high = part.split("-")
+            reserved.update(range(int(low), int(high) + 1))
+        elif part.strip():
+            reserved.add(int(part))
+    return reserved
+
+
+def evaluate_ephemeral_ports(
+    ports: dict[str, int], ephemeral_range: tuple[int, int], reserved: set[int]
+) -> CheckResult:
+    """Fail a nightly port the kernel may hand to an outgoing connection.
+
+    Any process's outgoing connection can be given a port from the
+    ephemeral range, which then makes the node's listen fail at random.
+    """
+    low, high = ephemeral_range
+    exposed = [
+        f"{name} {port}"
+        for name, port in ports.items()
+        if low <= port <= high and port not in reserved
+    ]
+    if exposed:
+        return CheckResult(
+            "ephemeral_ports",
+            FAIL,
+            f"{', '.join(exposed)} in ephemeral range {low}-{high}; pick ports "
+            "outside it or add them to net.ipv4.ip_local_reserved_ports",
+        )
+    return CheckResult("ephemeral_ports", PASS, f"outside ephemeral range {low}-{high}")
+
+
 def evaluate_bitcoind_pin(pinned_commit: str, branch_head: str, branch: str) -> CheckResult:
     """Note when the testnet5 bitcoind branch moves past the pinned commit."""
     if pinned_commit == "":
@@ -255,6 +291,21 @@ def _port_check(name: str, port: int) -> CheckResult:
     return CheckResult(f"port_{name}", PASS, f"port {port} free")
 
 
+def _ephemeral_ports_check(settings: Settings) -> CheckResult:
+    sysctl_dir = Path("/proc/sys/net/ipv4")
+    try:
+        low, high = (sysctl_dir / "ip_local_port_range").read_text().split()
+        reserved = parse_reserved_ports((sysctl_dir / "ip_local_reserved_ports").read_text())
+    except (OSError, ValueError) as error:
+        return CheckResult("ephemeral_ports", INFO, f"could not read port sysctls: {error}")
+    ports = {
+        "p2p": settings.p2p_port,
+        "stratum": settings.stratum_port,
+        "api": settings.api_port,
+    }
+    return evaluate_ephemeral_ports(ports, (int(low), int(high)), reserved)
+
+
 def _free_space_check(settings: Settings) -> CheckResult:
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(settings.state_dir).free
@@ -307,6 +358,7 @@ def run_preflight(settings: Settings) -> list[CheckResult]:
         _port_check("p2p", settings.p2p_port),
         _port_check("stratum", settings.stratum_port),
         _port_check("api", settings.api_port),
+        _ephemeral_ports_check(settings),
         _free_space_check(settings),
         _bitcoind_pin_check(settings),
         _production_unit_check(settings),

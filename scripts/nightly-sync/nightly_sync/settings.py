@@ -77,7 +77,8 @@ def load_settings(environment: dict[str, str] | None = None) -> Settings:
 
     The nightly ports default to values that collide with neither the
     P2Poolv2 defaults nor a production testnet5 instance (56886, 3333,
-    46884-46887).
+    46884-46887), and sit below the kernel's usual ephemeral range
+    (32768-60999), so no outgoing connection can be handed one of them.
     """
     if environment is None:
         environment = dict(os.environ)
@@ -100,9 +101,9 @@ def load_settings(environment: dict[str, str] | None = None) -> Settings:
             "REFERENCE_URL", "https://testnet5.p2poolv2.org"
         ).rstrip("/"),
         state_dir=Path(environment.get("NIGHTLY_STATE_DIR", str(default_state_dir))),
-        p2p_port=_port(environment, "NIGHTLY_P2P_PORT", 57886),
+        p2p_port=_port(environment, "NIGHTLY_P2P_PORT", 26886),
         stratum_port=_port(environment, "NIGHTLY_STRATUM_PORT", 3343),
-        api_port=_port(environment, "NIGHTLY_API_PORT", 46897),
+        api_port=_port(environment, "NIGHTLY_API_PORT", 26897),
         minimum_free_gigabytes=_integer(environment, "NIGHTLY_MIN_FREE_GB", 20),
         production_unit=environment.get("PRODUCTION_UNIT", ""),
         source_repo=environment.get(

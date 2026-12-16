@@ -13,10 +13,12 @@ from nightly_sync.preflight import (
     evaluate_bitcoin_genesis,
     evaluate_bitcoin_synced,
     evaluate_bitcoind_pin,
+    evaluate_ephemeral_ports,
     evaluate_free_space,
     evaluate_reference_chain_info,
     evaluate_zmq_hashblock,
     evaluate_zmq_without_rpc,
+    parse_reserved_ports,
     preflight_failed,
 )
 from nightly_sync.settings import TESTNET5_BITCOIN_GENESIS, TESTNET5_SHARE_GENESIS
@@ -109,6 +111,28 @@ class ReferenceChainInfoTest(unittest.TestCase):
             "chain_tip_blockhash": None,
         }
         self.assertEqual(evaluate_reference_chain_info(chain_info).status, FAIL)
+
+
+class EphemeralPortsTest(unittest.TestCase):
+    def test_ports_below_range_pass(self) -> None:
+        ports = {"p2p": 26886, "stratum": 3343, "api": 26897}
+        self.assertEqual(evaluate_ephemeral_ports(ports, (32768, 60999), set()).status, PASS)
+
+    def test_port_inside_range_fails(self) -> None:
+        ports = {"p2p": 57886, "stratum": 3343, "api": 26897}
+        result = evaluate_ephemeral_ports(ports, (32768, 60999), set())
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("p2p 57886", result.detail)
+
+    def test_reserved_port_inside_range_passes(self) -> None:
+        ports = {"p2p": 57886, "stratum": 3343, "api": 26897}
+        self.assertEqual(evaluate_ephemeral_ports(ports, (32768, 60999), {57886}).status, PASS)
+
+    def test_parse_reserved_ports_with_ranges(self) -> None:
+        self.assertEqual(parse_reserved_ports("57886,46897-46898\n"), {57886, 46897, 46898})
+
+    def test_parse_empty_reserved_ports(self) -> None:
+        self.assertEqual(parse_reserved_ports("\n"), set())
 
 
 class FreeSpaceTest(unittest.TestCase):

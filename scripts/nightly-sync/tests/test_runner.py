@@ -87,9 +87,9 @@ class RenderConfigTest(unittest.TestCase):
     def test_config_is_valid_toml_for_testnet5_on_nightly_ports(self) -> None:
         config = tomllib.loads(render_config(self.settings, self.paths, ["127.0.0.1"]))
         self.assertEqual(config["stratum"]["network"], "testnet5")
-        self.assertEqual(config["network"]["listen_address"], "/ip4/0.0.0.0/tcp/57886")
+        self.assertEqual(config["network"]["listen_address"], "/ip4/0.0.0.0/tcp/26886")
         self.assertEqual(config["stratum"]["port"], 3343)
-        self.assertEqual(config["api"]["port"], 46897)
+        self.assertEqual(config["api"]["port"], 26897)
         self.assertEqual(config["stratum"]["zmqpubhashblock"], "tcp://127.0.0.1:28333")
 
     def test_config_blocks_host_addresses_and_uses_dns_seeds(self) -> None:
