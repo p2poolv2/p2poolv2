@@ -1,6 +1,8 @@
 """Command line entry point: python3 -m nightly_sync <command> --run-dir DIR.
 
 Commands: preflight (checks only) and run (the whole nightly suite).
+`run --ref BRANCH` builds that branch (or commit) on origin for the main
+and upgrade runs instead of main.
 Exit codes: 0 ok, 1 regression, 2 infrastructure failure, 3 bad settings.
 """
 
@@ -20,6 +22,11 @@ def _parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="nightly_sync")
     parser.add_argument("command", choices=["preflight", "run"])
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument(
+        "--ref",
+        default="main",
+        help="branch on origin or commit for the main and upgrade runs (default main)",
+    )
     return parser.parse_args()
 
 
@@ -41,7 +48,7 @@ def main() -> int:
     if arguments.command == "preflight":
         passed = preflight_step(settings, arguments.run_dir) is not None
         return EXIT_OK if passed else EXIT_INFRA_FAILURE
-    return run_nightly(settings, arguments.run_dir)
+    return run_nightly(settings, arguments.run_dir, arguments.ref)
 
 
 if __name__ == "__main__":

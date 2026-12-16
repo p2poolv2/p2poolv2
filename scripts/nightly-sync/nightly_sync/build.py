@@ -86,14 +86,34 @@ def update_source(state_dir: Path, source_repo: str) -> Path:
     return source_dir
 
 
-def resolve_targets(source_dir: Path) -> tuple[tuple[str, str], tuple[str, str]]:
-    """Return (label, commit) for the latest release tag and for origin/main."""
+def resolve_targets(
+    source_dir: Path, head_ref: str
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Return (label, commit) for the latest release tag and for head_ref.
+
+    head_ref is a branch on origin (main by default, or a fix branch to
+    check before it merges) or a commit; a branch name is resolved on
+    origin so the fetched tip is built, never a stale local branch.
+    """
+    if head_ref.startswith("-"):
+        raise BuildError(f"ref {head_ref!r} must not start with '-'")
     release_tag = select_release_tag(_git(source_dir, "tag", "--list", "v*").split())
     if release_tag is None:
         raise BuildError("no v<semver> release tag found")
     release_commit = _git(source_dir, "rev-parse", f"{release_tag}^{{commit}}")
-    main_commit = _git(source_dir, "rev-parse", "origin/main")
-    return (release_tag, release_commit), ("main", main_commit)
+    return (release_tag, release_commit), (head_ref, _resolve_ref(source_dir, head_ref))
+
+
+def _resolve_ref(source_dir: Path, ref: str) -> str:
+    """Commit of origin/<ref> if that branch exists, else of ref itself."""
+    try:
+        return _git(source_dir, "rev-parse", "--verify", "--quiet", f"origin/{ref}^{{commit}}")
+    except BuildError:
+        pass
+    try:
+        return _git(source_dir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except BuildError as error:
+        raise BuildError(f"ref {ref!r} is neither a branch on origin nor a commit") from error
 
 
 def build_commit(

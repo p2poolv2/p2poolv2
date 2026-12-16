@@ -138,19 +138,28 @@ def preflight_step(settings: Settings, run_dir: Path) -> list[CheckResult] | Non
     return results
 
 
-def run_nightly(settings: Settings, run_dir: Path) -> int:
-    """Run the whole suite and return the process exit code."""
+def run_nightly(settings: Settings, run_dir: Path, head_ref: str) -> int:
+    """Run the whole suite and return the process exit code.
+
+    head_ref is what the main and upgrade runs build: main for the
+    nightly, or a branch to check by hand before it merges. Its name is
+    the label in each result, so history can tell the two apart.
+    """
     preflight_results = preflight_step(settings, run_dir)
     if preflight_results is None:
         return EXIT_INFRA_FAILURE
     prune_old_runs(run_dir.parent, run_dir, settings.keep_run_days)
     try:
         source_dir = update_source(settings.state_dir, settings.source_repo)
-        release_target, main_target = resolve_targets(source_dir)
+        release_target, main_target = resolve_targets(source_dir, head_ref)
     except BuildError as error:
         print(f"fetching source failed: {error}")
         return EXIT_INFRA_FAILURE
-    print(f"release {release_target[0]} {release_target[1]}, main {main_target[1]}", flush=True)
+    print(
+        f"release {release_target[0]} {release_target[1]}, "
+        f"main run on {main_target[0]} {main_target[1]}",
+        flush=True,
+    )
     release_build, release_failure = _build_or_fail(
         settings, source_dir, "release", release_target, run_dir
     )

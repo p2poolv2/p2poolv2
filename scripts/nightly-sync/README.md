@@ -58,7 +58,14 @@ production testnet5 instance on the same host.
 ```sh
 scripts/nightly-sync/run.sh preflight   # checks only
 scripts/nightly-sync/run.sh             # the whole nightly suite
+scripts/nightly-sync/run.sh run --ref fix-branch
 ```
+
+`--ref` checks a branch before it merges: the main and upgrade runs
+build `origin/<ref>` (a branch pushed to `P2POOLV2_SOURCE_REPO`, or a
+commit) instead of `origin/main`. The release run is unchanged. The
+run kind stays `main`, and each result's `label` names the ref, so a
+branch run is never mistaken for a main run.
 
 Exit codes: 0 ok, 1 regression, 2 infrastructure failure (preflight
 or fetching the source), 3 bad env file or settings, 4 another run
@@ -69,7 +76,7 @@ holds the lock.
 1. Preflight (below).
 2. Clone or fetch the repo into `<state>/src`, a checkout used only
    by this suite. Pick the highest `v<major>.<minor>.<patch>` tag
-   (no `-rc`) and `origin/main`.
+   (no `-rc`) and `origin/main`, or `origin/<ref>` with `--ref`.
 3. Build `p2poolv2` and `verify_chain` for each, sharing
    `<state>/target`. Binaries are kept in `<state>/builds/<commit>/`,
    so an unchanged commit is not rebuilt.
