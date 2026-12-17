@@ -7,6 +7,7 @@ host overrides them through its ansible-templated env file.
 """
 
 import os
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +45,9 @@ class Settings:
     poll_interval_seconds: int
     build_timeout_seconds: int
     keep_run_days: int
+    pushgateway_url: str
+    pushgateway_user: str
+    pushgateway_password: str
 
 
 def _required(environment: dict[str, str], name: str) -> str:
@@ -70,6 +74,27 @@ def _integer(environment: dict[str, str], name: str, default: int) -> int:
         return int(text)
     except ValueError as error:
         raise SettingsError(f"{name}={text!r} is not an integer") from error
+
+
+def _pushgateway_url(environment: dict[str, str]) -> str:
+    """Pushgateway base URL, or empty to skip pushing.
+
+    Credentials over plain http are refused unless the gateway is on
+    this host, so a password never crosses the network unencrypted.
+    """
+    url = environment.get("NIGHTLY_PUSHGATEWAY_URL", "").rstrip("/")
+    if url == "":
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SettingsError(f"NIGHTLY_PUSHGATEWAY_URL={url!r} is not an http(s) URL")
+    has_credentials = environment.get("NIGHTLY_PUSHGATEWAY_PASSWORD", "") != ""
+    local_host = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme == "http" and has_credentials and not local_host:
+        raise SettingsError(
+            "NIGHTLY_PUSHGATEWAY_URL must be https when a password is set for a remote gateway"
+        )
+    return url
 
 
 def load_settings(environment: dict[str, str] | None = None) -> Settings:
@@ -119,4 +144,7 @@ def load_settings(environment: dict[str, str] | None = None) -> Settings:
         poll_interval_seconds=_integer(environment, "NIGHTLY_POLL_INTERVAL_SECONDS", 10),
         build_timeout_seconds=_integer(environment, "NIGHTLY_BUILD_TIMEOUT_SECONDS", 5400),
         keep_run_days=_integer(environment, "NIGHTLY_KEEP_RUN_DAYS", 30),
+        pushgateway_url=_pushgateway_url(environment),
+        pushgateway_user=environment.get("NIGHTLY_PUSHGATEWAY_USER", ""),
+        pushgateway_password=environment.get("NIGHTLY_PUSHGATEWAY_PASSWORD", ""),
     )

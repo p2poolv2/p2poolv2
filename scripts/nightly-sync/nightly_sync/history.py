@@ -51,20 +51,29 @@ def bitcoind_version(preflight_results: list[CheckResult]) -> str | None:
 
 
 def sync_record(
-    run: str, finished_at: str, result: SyncResult, bitcoind: str | None
+    run: str, finished_at: str, result: SyncResult, bitcoind: str | None, track: str
 ) -> dict[str, Any]:
-    """History record for one sync run."""
-    record: dict[str, Any] = {"run": run, "finished_at": finished_at, "bitcoind": bitcoind}
+    """History record for one sync run. track is "main" for the scheduled
+    nightly and "branch" for --ref and --local runs."""
+    record: dict[str, Any] = {
+        "run": run,
+        "finished_at": finished_at,
+        "track": track,
+        "bitcoind": bitcoind,
+    }
     record.update({name: getattr(result, name) for name in RECORDED_FIELDS})
     return record
 
 
-def infra_record(run: str, finished_at: str, failures: list[str]) -> dict[str, Any]:
+def infra_record(
+    run: str, finished_at: str, failures: list[str], track: str
+) -> dict[str, Any]:
     """History record for a night that never reached the syncs, so gaps
     in the trend are explained."""
     return {
         "run": run,
         "finished_at": finished_at,
+        "track": track,
         "kind": INFRA,
         "label": "",
         "commit": "",

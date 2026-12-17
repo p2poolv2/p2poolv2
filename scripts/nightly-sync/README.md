@@ -6,8 +6,8 @@ store to `main`, and alerts on failures and performance drift. The
 target is a Linux box with a synced testnet5 bitcoind, where an
 ansible role installs it and a systemd timer runs it nightly.
 
-Status: preflight, runner, history and findings. Matrix alerts and
-the trend page follow.
+Status: preflight, runner, history, findings and a Pushgateway push
+for a private Grafana dashboard. Grafana alert rules follow.
 
 ## Requirements
 
@@ -49,6 +49,9 @@ default:
 | `NIGHTLY_POLL_INTERVAL_SECONDS` | `10` |
 | `NIGHTLY_BUILD_TIMEOUT_SECONDS` | `5400` per build |
 | `NIGHTLY_KEEP_RUN_DAYS` | `30` |
+| `NIGHTLY_PUSHGATEWAY_URL` | empty: no push; e.g. `https://grafana.example.org/pushgateway` |
+| `NIGHTLY_PUSHGATEWAY_USER` | empty: no basic auth |
+| `NIGHTLY_PUSHGATEWAY_PASSWORD` | empty; needs `https` unless the gateway is local |
 
 The nightly ports stay clear of the P2Poolv2 defaults and of a
 production testnet5 instance on the same host. They also sit below
@@ -99,8 +102,9 @@ holds the lock.
      any store migrations main adds and catches up the shares mined
      since. Skipped if the release run failed.
 5. Write `summary.json`, judge the night against the history
-   (`findings.json`), then append tonight's records to
-   `<state>/history.json`.
+   (`findings.json`), append tonight's records to
+   `<state>/history.json`, then push the night to the Pushgateway if
+   one is configured.
 
 Each sync writes a config with this host's addresses plus
 `NIGHTLY_BLOCKED_IPS` in `blocked_ips`, so the node syncs from public
@@ -190,6 +194,39 @@ normal churn on a public network. Any other `ERROR` line is a warning.
 
 Runs with `--ref` or `--local` are recorded and checked against
 main's baseline, but only runs of `main` itself form that baseline.
+
+## Prometheus and Grafana
+
+With `NIGHTLY_PUSHGATEWAY_URL` set, the end of each run pushes the
+night to a Prometheus Pushgateway, one group per kind and track:
+
+```
+PUT <url>/metrics/job/p2poolv2_nightly/kind/<kind>/track/<track>
+```
+
+- `kind`: `release`, `main`, `upgrade`, `infra` and `findings`.
+- `track`: `main` for the scheduled nightly, `branch` for `--ref` and
+  `--local` runs, so a branch check never overwrites main's numbers.
+
+Each PUT replaces its group, so series of an older ref or commit
+vanish instead of lingering. Every metric is a gauge with a `ref`
+label: run and last-pass timestamps, `passed`, `verdict{verdict}`,
+`commit{commit}`, phase times, shares per second and the trend floor,
+peak memory, CPU, store size, peers and log line counts. Findings are
+pushed as `p2poolv2_nightly_finding{severity,finding_kind,check}`.
+
+Prometheus must scrape the gateway with `honor_labels: true`, or the
+pushed `job` and grouping labels are renamed `exported_*`. The gateway
+can sit on another host behind nginx with TLS and basic auth; the
+runner only needs PUT on `/metrics/job/p2poolv2_nightly/`. A failed
+push is a warning in `run.log` and does not change the exit code; the
+dashboard's "Since last run" panel shows a missing night.
+
+The dashboard is `prometheus/grafana/dashboards/nightly-sync-provision.json`
+(uid `p2poolv2-nightly`), provisioned with the other private
+dashboards: it needs a Grafana login and is not shared externally.
+`history.json` stays the long-term record; the dashboard shows what
+Prometheus retains.
 
 ## Limits
 
