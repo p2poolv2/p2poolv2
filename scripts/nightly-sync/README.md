@@ -222,10 +222,19 @@ runner only needs PUT on `/metrics/job/p2poolv2_nightly/`. A failed
 push is a warning in `run.log` and does not change the exit code; the
 dashboard's "Since last run" panel shows a missing night.
 
-The dashboard is `prometheus/grafana/dashboards/nightly-sync-provision.json`
-(uid `p2poolv2-nightly`), provisioned with the other private
-dashboards: it needs a Grafana login and is not shared externally.
-`history.json` stays the long-term record; the dashboard shows what
+There are two dashboards, provisioned with the other Grafana
+dashboards:
+
+- `prometheus/grafana/dashboards/nightly-sync-provision.json` (uid
+  `p2poolv2-nightly`) is private: it needs a Grafana login and has a
+  `track` variable to show `branch` runs.
+- `prometheus/grafana/dashboards-public/nightly-sync-public.json`
+  (uid `p2poolv2-nightly-pub`) is the variable-free copy for Grafana's
+  *Share externally*. Its queries are fixed to `track="main"`, so
+  branch names from `--ref` and `--local` runs never appear on it.
+  Change both files together.
+
+`history.json` stays the long-term record; the dashboards show what
 Prometheus retains.
 
 ## Limits
