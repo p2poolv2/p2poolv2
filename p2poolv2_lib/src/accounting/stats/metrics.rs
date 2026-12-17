@@ -79,6 +79,7 @@ impl PoolMetrics {
             accepted_total: pool_stats.accepted_total,
             accepted_difficulty_total: pool_stats.accepted_difficulty_total,
             rejected_total: pool_stats.rejected_total,
+            best_share_ever: pool_stats.best_share_ever,
             users: pool_stats.users,
             ..Default::default()
         })
@@ -737,6 +738,7 @@ mod tests {
         );
         assert_eq!(reloaded.accepted_total, metrics.accepted_total);
         assert_eq!(reloaded.rejected_total, metrics.rejected_total);
+        assert_eq!(reloaded.best_share_ever, 134);
         // Users that never submitted a share are filtered out when saving to JSON
         assert!(!reloaded.users.contains_key("user4"));
         // Active user1 with worker1 should be present
