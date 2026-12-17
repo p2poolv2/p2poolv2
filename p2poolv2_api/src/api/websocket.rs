@@ -352,6 +352,7 @@ mod tests {
             miner_bitcoin_address: "tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q".to_string(),
             miner_address: make_test_share_program(2),
             timestamp: 999,
+            bits: bitcoin::CompactTarget::from_consensus(0x1d00ffff),
             height: Some(41),
         };
         let event = MonitoringEvent::Share(ShareInfo {

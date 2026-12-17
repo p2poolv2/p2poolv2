@@ -900,6 +900,7 @@ mod tests {
                 miner_bitcoin_address: "tb1qx6e0gj7q7xurl08cwnpmeve6w6zf4tw6vfwe3f".to_string(),
                 miner_address: make_test_share_program(2),
                 timestamp: 100,
+                bits: CompactTarget::from_consensus(0x1d00ffff),
                 height: Some(1),
             }],
         }
@@ -993,6 +994,7 @@ mod tests {
                 miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
                 miner_address: make_test_share_program(2),
                 timestamp: 1699999990,
+                bits: CompactTarget::from_consensus(0x1d00ffff),
                 height: Some(1),
             }],
         }];
