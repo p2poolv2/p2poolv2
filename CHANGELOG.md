@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The minimum supported Rust version is now 1.89, required by `aes`
   0.9.4, which the `snow` update pulls in.
 
+### Fixed
+
+- A candidate chain reorg that forked from the confirmed chain left the
+  blocks it replaced marked as candidates. A later reorg could then
+  start from one of them, leaving the candidate chain unlinked and
+  clearing confirmed membership from blocks still on the confirmed
+  chain. A fresh sync of testnet5 confirmed a competing branch at
+  heights 1 to 13 this way, which `verify_chain` reports. Stores that
+  already have it are not repaired; resync to fix them. Stale
+  candidate marks in existing stores stop mattering once they fall
+  below the prune target.
+
 ## [v0.19.1] - 2026-11-30
 
 This is a security release. All P2Poolv2 nodes should upgrade.

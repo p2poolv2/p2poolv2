@@ -813,6 +813,14 @@ mod tests {
 
         // Genesis should still be confirmed, not demoted
         assert!(store.is_confirmed(&genesis.block_hash()));
+        //* share1 and share2 leave the candidate index but stay on the
+        //* confirmed chain, so they keep Confirmed membership.
+        assert!(store.is_confirmed(&share1.block_hash()));
+        assert!(store.is_confirmed(&share2.block_hash()));
+        assert_eq!(
+            store.get_candidate_at_height(1).unwrap(),
+            fork_share1.block_hash()
+        );
     }
 
     /// Re-organising a header that is already confirmed must not
@@ -1233,5 +1241,249 @@ mod tests {
             store.get_top_candidate().unwrap().hash,
             share_p.block_hash()
         );
+    }
+
+    /// Header sync serves headers by height, so two equal-work branches from
+    /// genesis arrive interleaved and the candidate chain flips between them.
+    /// The candidate index must still hold one linked branch, and exactly its
+    /// blocks may carry Candidate membership.
+    ///
+    /// Branches R and F are children of genesis, every share with equal
+    /// work, organised in the order seen on testnet5:
+    /// R1, F1, F2, R2, R3, F3, F4, R4, R5. R5 has the most work, so the
+    /// candidate chain must end as R1..R5.
+    ///
+    /// Fail-first: a reorg whose walk reaches the confirmed chain left the
+    /// displaced candidates marked Candidate. A later walk stopped at such a
+    /// stale block mid-chain and replaced only the heights above it, leaving
+    /// F1, F2 below R3 in the index.
+    #[test]
+    fn test_organise_header_interleaved_branches_keep_candidate_index_linked() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let share_r1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695a01)
+            .build();
+        let share_r2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_r1.block_hash().to_string())
+            .nonce(0xe9695a02)
+            .build();
+        let share_r3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_r2.block_hash().to_string())
+            .nonce(0xe9695a03)
+            .build();
+        let share_r4 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_r3.block_hash().to_string())
+            .nonce(0xe9695a04)
+            .build();
+        let share_r5 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_r4.block_hash().to_string())
+            .nonce(0xe9695a05)
+            .build();
+        let share_f1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695b01)
+            .build();
+        let share_f2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_f1.block_hash().to_string())
+            .nonce(0xe9695b02)
+            .build();
+        let share_f3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_f2.block_hash().to_string())
+            .nonce(0xe9695b03)
+            .build();
+        let share_f4 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_f3.block_hash().to_string())
+            .nonce(0xe9695b04)
+            .build();
+
+        //* R1 bootstraps the candidate chain; F2 then outweighs it and its
+        //* walk reaches confirmed genesis.
+        store.push_to_candidate_chain(&share_r1).unwrap();
+        store.push_to_candidate_chain(&share_f1).unwrap();
+        store.push_to_candidate_chain(&share_f2).unwrap();
+        //* R3 takes the chain back, F4 again from genesis, then R5.
+        store.push_to_candidate_chain(&share_r2).unwrap();
+        store.push_to_candidate_chain(&share_r3).unwrap();
+        store.push_to_candidate_chain(&share_f3).unwrap();
+        store.push_to_candidate_chain(&share_f4).unwrap();
+        store.push_to_candidate_chain(&share_r4).unwrap();
+        store.push_to_candidate_chain(&share_r5).unwrap();
+
+        //* The index holds R1..R5, so each candidate's parent is the one below.
+        assert_eq!(store.get_top_candidate_height().unwrap(), 5);
+        assert_eq!(
+            store.get_candidate_at_height(1).unwrap(),
+            share_r1.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            share_r2.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(3).unwrap(),
+            share_r3.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(4).unwrap(),
+            share_r4.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(5).unwrap(),
+            share_r5.block_hash()
+        );
+
+        //* Only the index entries carry Candidate membership.
+        assert!(store.is_candidate(&share_r1.block_hash()));
+        assert!(store.is_candidate(&share_r5.block_hash()));
+        assert!(!store.is_candidate(&share_f1.block_hash()));
+        assert!(!store.is_candidate(&share_f2.block_hash()));
+        assert!(!store.is_candidate(&share_f3.block_hash()));
+        assert!(!store.is_candidate(&share_f4.block_hash()));
+    }
+
+    /// A short fork at the tip resolved after its fork point was confirmed,
+    /// then reversed. The confirmed winner must keep Confirmed membership and
+    /// the candidate index must stay linked.
+    ///
+    /// Layout: genesis -> C (confirmed h:1). Branch A: A1 (h:2), A2 (h:3) on
+    /// the candidate chain, ahead of confirmed. Branch B: B1, B2, B3 from C;
+    /// B3 outweighs A2, its walk reaches confirmed C, and B is then promoted.
+    /// A3 (heavy) then outweighs B3, and A4 lets the confirmed chain follow.
+    ///
+    /// Fail-first: B's reorg left A1, A2 marked Candidate. A3's walk stopped
+    /// at A2, so the candidate reorg replaced only h:3 and up and set B2, B3
+    /// to chain None while they were still on the confirmed chain.
+    #[test]
+    fn test_organise_header_fork_reversal_keeps_confirmed_membership() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let share_c = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695c01)
+            .build();
+        store.push_to_confirmed_chain(&share_c).unwrap();
+
+        let share_a1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_c.block_hash().to_string())
+            .nonce(0xe9695c11)
+            .build();
+        let share_a2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_a1.block_hash().to_string())
+            .nonce(0xe9695c12)
+            .build();
+        let share_a3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_a2.block_hash().to_string())
+            .work(2)
+            .nonce(0xe9695c13)
+            .build();
+        let share_a4 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_a3.block_hash().to_string())
+            .nonce(0xe9695c14)
+            .build();
+        let share_b1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_c.block_hash().to_string())
+            .nonce(0xe9695c21)
+            .build();
+        let share_b2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_b1.block_hash().to_string())
+            .nonce(0xe9695c22)
+            .build();
+        let share_b3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_b2.block_hash().to_string())
+            .nonce(0xe9695c23)
+            .build();
+
+        //* A runs ahead of confirmed C on the candidate chain.
+        store.push_to_candidate_chain(&share_a1).unwrap();
+        store.push_to_candidate_chain(&share_a2).unwrap();
+
+        //* B3 outweighs A2; its walk passes B2, B1 and stops at confirmed C.
+        store.push_to_candidate_chain(&share_b1).unwrap();
+        store.push_to_candidate_chain(&share_b2).unwrap();
+        store.push_to_candidate_chain(&share_b3).unwrap();
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            share_b1.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(4).unwrap(),
+            share_b3.block_hash()
+        );
+        assert!(!store.is_candidate(&share_a1.block_hash()));
+        assert!(!store.is_candidate(&share_a2.block_hash()));
+
+        //* Promote B: store bodies, mark validated, organise the block.
+        let mut batch = Store::get_write_batch();
+        store.add_share_block(&share_b1, &mut batch).unwrap();
+        store.add_share_block(&share_b2, &mut batch).unwrap();
+        store.add_share_block(&share_b3, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        store.mark_candidate_chain_block_valid();
+        let mut batch = Store::get_write_batch();
+        assert_eq!(store.organise_block(&mut batch).unwrap(), Some(4));
+        store.commit_batch(batch).unwrap();
+
+        //* A3 outweighs B3: the candidate chain goes back to A from C.
+        store.push_to_candidate_chain(&share_a3).unwrap();
+
+        //* B is still the confirmed chain, so it keeps Confirmed membership.
+        assert!(store.is_confirmed(&share_b1.block_hash()));
+        assert!(store.is_confirmed(&share_b2.block_hash()));
+        assert!(store.is_confirmed(&share_b3.block_hash()));
+        //* The candidate index holds A1..A3 above C, linked.
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            share_a1.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(3).unwrap(),
+            share_a2.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(4).unwrap(),
+            share_a3.block_hash()
+        );
+        assert!(store.is_candidate(&share_a1.block_hash()));
+        assert!(store.is_candidate(&share_a3.block_hash()));
+
+        //* A4 takes the candidate tip above the confirmed height, so the
+        //* confirmed chain reorgs from C to A.
+        store.push_to_candidate_chain(&share_a4).unwrap();
+        let mut batch = Store::get_write_batch();
+        store.add_share_block(&share_a1, &mut batch).unwrap();
+        store.add_share_block(&share_a2, &mut batch).unwrap();
+        store.add_share_block(&share_a3, &mut batch).unwrap();
+        store.add_share_block(&share_a4, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        store.mark_candidate_chain_block_valid();
+        let mut batch = Store::get_write_batch();
+        assert_eq!(store.organise_block(&mut batch).unwrap(), Some(5));
+        store.commit_batch(batch).unwrap();
+
+        assert_eq!(
+            store.get_confirmed_at_height(2).unwrap(),
+            share_a1.block_hash()
+        );
+        assert_eq!(
+            store.get_confirmed_at_height(5).unwrap(),
+            share_a4.block_hash()
+        );
+        assert!(!store.is_confirmed(&share_b1.block_hash()));
+        assert!(!store.is_confirmed(&share_b3.block_hash()));
+        assert!(!store.is_candidate(&share_b3.block_hash()));
     }
 }

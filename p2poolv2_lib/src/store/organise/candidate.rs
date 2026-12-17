@@ -619,7 +619,7 @@ impl Store {
         })?;
 
         if self.is_confirmed(branch_point) {
-            self.reorg_candidate_from_confirmed(&branch, batch)
+            self.reorg_candidate_from_confirmed(&branch, top_candidate, batch)
         } else {
             self.reorg_candidate_from_candidate(&branch, top_candidate, batch)
         }
@@ -745,9 +745,9 @@ impl Store {
 
     /// Reorg when the branch point is on the candidate chain.
     ///
-    /// Removes old candidate entries from the branch point to the
-    /// current top, resetting their status to HeaderValid. Then writes
-    /// the new branch as candidates.
+    /// Detaches the old candidate entries from the branch point to the
+    /// current top, then writes the new branch (branch point included) as
+    /// candidates.
     fn reorg_candidate_from_candidate(
         &self,
         branch: &VecDeque<BlockHash>,
@@ -758,29 +758,72 @@ impl Store {
             StoreError::NotFound("Empty branch in reorg_candidate_from_candidate.".into())
         })?;
         let reorged_out_chain = self.get_candidates_chain(branch_point, top_candidate)?;
-        for (height, uncandidate) in &reorged_out_chain {
-            self.delete_candidate_entry(*height, batch);
-            let mut metadata = self.get_block_metadata(uncandidate)?;
-            metadata.chain = ChainMembership::None;
-            self.update_block_metadata(uncandidate, &metadata, batch)?;
-        }
+        self.detach_candidates(&reorged_out_chain, batch)?;
 
         self.write_branch_as_candidates(branch, batch)
     }
 
     /// Reorg when the branch point is on the confirmed chain.
     ///
-    /// No old candidate entries need removal. Writes all branch
-    /// members above the confirmed branch point as candidates.
+    /// The candidate chain may run ahead of the confirmed chain, so the old
+    /// candidate entries above the confirmed branch point are detached
+    /// first; left in place, their blocks would keep Candidate membership
+    /// while off the index, and a later walk would stop at one of them as a
+    /// false branch point. Then writes all branch members above the
+    /// confirmed branch point as candidates.
     fn reorg_candidate_from_confirmed(
         &self,
         branch: &VecDeque<BlockHash>,
+        top_candidate: Option<&TopResult>,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<(Height, Chain), StoreError> {
         let mut entries = branch.iter();
-        entries.next(); // skip the confirmed branch point
+        let branch_point = entries.next().ok_or_else(|| {
+            StoreError::NotFound("Empty branch in reorg_candidate_from_confirmed.".into())
+        })?;
+        if let Some(top) = top_candidate {
+            let branch_point_height = self
+                .get_block_metadata(branch_point)?
+                .expected_height
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!(
+                        "Branch point {branch_point} missing expected_height"
+                    ))
+                })?;
+            let reorged_out_chain = self.get_candidates(branch_point_height + 1, top.height)?;
+            self.detach_candidates(&reorged_out_chain, batch)?;
+        }
         let above_confirmed: VecDeque<BlockHash> = entries.copied().collect();
         self.write_branch_as_candidates(&above_confirmed, batch)
+    }
+
+    /// Remove `candidates` from the candidate index and clear their
+    /// Candidate membership.
+    ///
+    /// The candidate index also covers confirmed heights, so an entry may
+    /// hold a confirmed block. Such an entry is left in place with its
+    /// Confirmed membership: a promoted block keeps its candidate index
+    /// entry, and the invalidation fallback in
+    /// `set_top_candidate_height_after_rebuild` reads the confirmed tip's
+    /// entry as the top candidate. Callers detach before writing the new
+    /// branch, so an index key the branch rewrites ends with the branch's
+    /// value in the batch.
+    fn detach_candidates(
+        &self,
+        candidates: &[(Height, BlockHash)],
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<(), StoreError> {
+        for (height, uncandidate) in candidates {
+            let mut metadata = self.get_block_metadata(uncandidate)?;
+            if metadata.chain != ChainMembership::Confirmed {
+                self.delete_candidate_entry(*height, batch);
+                if metadata.chain == ChainMembership::Candidate {
+                    metadata.chain = ChainMembership::None;
+                    self.update_block_metadata(uncandidate, &metadata, batch)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Write a sequence of blockhashes as candidate entries, updating
@@ -3314,5 +3357,75 @@ mod tests {
             .scan_candidate_blocks_needing_validation(1, 2, 1)
             .unwrap();
         assert_eq!(limited, vec![share1.block_hash(), share2.block_hash()]);
+    }
+
+    /// Invalidating the tip of a heavier but shorter fork falls back to the
+    /// confirmed tip, which must still be readable as the top candidate.
+    ///
+    /// Layout: genesis -> C1 -> C2 -> C3, all confirmed. F1 -> F2 forks from
+    /// genesis; F2 is heavy, so the two-share fork outweighs C3 and becomes
+    /// the candidate chain, with its top at h:2 below the confirmed h:3.
+    /// F2 is then invalidated with no sibling to replace it, so the
+    /// candidate top falls back to the confirmed height.
+    ///
+    /// Fail-first: the reorg from the confirmed chain removed the candidate
+    /// index entry of C3, so the fallback top pointed at an empty height and
+    /// `get_top_candidate` failed.
+    #[test]
+    fn test_invalidating_shorter_fork_keeps_confirmed_tip_as_top_candidate() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let share_c1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695e01)
+            .build();
+        let share_c2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_c1.block_hash().to_string())
+            .nonce(0xe9695e02)
+            .build();
+        let share_c3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_c2.block_hash().to_string())
+            .nonce(0xe9695e03)
+            .build();
+        store.push_to_confirmed_chain(&share_c1).unwrap();
+        store.push_to_confirmed_chain(&share_c2).unwrap();
+        store.push_to_confirmed_chain(&share_c3).unwrap();
+
+        let share_f1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(0xe9695e11)
+            .build();
+        let share_f2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(share_f1.block_hash().to_string())
+            .work(4)
+            .nonce(0xe9695e12)
+            .build();
+
+        //* F2 makes the shorter fork heavier than C3; its walk reaches genesis
+        store.push_to_candidate_chain(&share_f1).unwrap();
+        store.push_to_candidate_chain(&share_f2).unwrap();
+        assert_eq!(store.get_top_candidate_height().unwrap(), 2);
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            share_f2.block_hash()
+        );
+
+        //* Invalidate F2: no sibling replaces it, so the top falls back to h:3
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&share_f2.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let top = store.get_top_candidate().unwrap();
+        assert_eq!(top.height, 3);
+        assert_eq!(top.hash, share_c3.block_hash());
+        assert!(store.is_confirmed(&share_c3.block_hash()));
     }
 }
