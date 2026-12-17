@@ -134,7 +134,7 @@ class FailureFindingTest(unittest.TestCase):
         self.assertEqual(checks(evaluate(tonight, [])), [(WARN, "main", "log_errors")])
 
     def test_infra_night_alerts(self) -> None:
-        tonight = [infra_record("2026-12-16", "2026-12-16T02:01:00+00:00", ["port_p2p: taken"])]
+        tonight = [infra_record("2026-12-16", "2026-12-16T02:01:00+00:00", ["port_p2p: taken"], "main")]
         self.assertEqual(checks(evaluate(tonight, [])), [(ALERT, "infra", "infra")])
 
 
@@ -185,7 +185,7 @@ class HistoryFileTest(unittest.TestCase):
             shares_per_second=216.6,
             log_dial_failure_count=133,
         )
-        entry = sync_record("20261216T010000Z", "2026-12-16T02:00:00+00:00", result, None)
+        entry = sync_record("20261216T010000Z", "2026-12-16T02:00:00+00:00", result, None, "main")
         self.assertEqual(entry["shares_per_second"], 216.6)
         self.assertEqual(entry["log_dial_failure_count"], 133)
         self.assertNotIn("log_sample_errors", entry)

@@ -39,6 +39,7 @@ from nightly_sync.preflight import (
     run_preflight,
     write_results,
 )
+from nightly_sync.pushgateway import BRANCH_TRACK, MAIN_TRACK, publish
 from nightly_sync.settings import Settings
 from nightly_sync.stats import evaluate
 from nightly_sync.sync import PASS, SyncResult, run_sync
@@ -145,22 +146,35 @@ def format_summary(results: list[SyncResult]) -> str:
     )
 
 
+def night_track(head_ref: str, local_checkout: Path | None) -> str:
+    """main for the scheduled nightly; branch for --ref and --local runs."""
+    if head_ref == "main" and local_checkout is None:
+        return MAIN_TRACK
+    return BRANCH_TRACK
+
+
 def record_and_evaluate(
-    settings: Settings, run_dir: Path, records: list[dict[str, Any]]
+    settings: Settings, run_dir: Path, records: list[dict[str, Any]], track: str
 ) -> None:
-    """Judge tonight's records against history, write findings.json, then
+    """Judge tonight's records against history, write findings.json,
     append the records to history (after judging, so tonight is never
-    its own baseline)."""
-    findings = evaluate(records, load_history(settings.state_dir))
+    its own baseline), then push the night to the Pushgateway."""
+    history_before = load_history(settings.state_dir)
+    findings = evaluate(records, history_before)
     findings_json = {"run": run_dir.name, "findings": [finding.to_dict() for finding in findings]}
     (run_dir / "findings.json").write_text(json.dumps(findings_json, indent=2) + "\n")
     append_history(settings.state_dir, records)
     for finding in findings:
         print(f"{finding.severity.upper():8} {finding.kind:8} {finding.check}: {finding.detail}")
+    for error in publish(settings, records, findings, history_before, track):
+        print(f"warning: pushgateway {error}")
 
 
-def _record_infra_failure(settings: Settings, run_dir: Path, failures: list[str]) -> int:
-    record_and_evaluate(settings, run_dir, [infra_record(run_dir.name, _now(), failures)])
+def _record_infra_failure(
+    settings: Settings, run_dir: Path, failures: list[str], track: str
+) -> int:
+    record = infra_record(run_dir.name, _now(), failures, track)
+    record_and_evaluate(settings, run_dir, [record], track)
     return EXIT_INFRA_FAILURE
 
 
@@ -185,6 +199,7 @@ def run_nightly(
     local_checkout, head_ref comes from that checkout, unpushed commits
     included, and is labelled local:<ref>.
     """
+    track = night_track(head_ref, local_checkout)
     preflight_results = preflight_step(settings, run_dir)
     if preflight_failed(preflight_results):
         failed = [
@@ -192,14 +207,14 @@ def run_nightly(
             for result in preflight_results
             if result.status == FAIL
         ]
-        return _record_infra_failure(settings, run_dir, failed)
+        return _record_infra_failure(settings, run_dir, failed, track)
     prune_old_runs(run_dir.parent, run_dir, settings.keep_run_days)
     try:
         source_dir = update_source(settings.state_dir, settings.source_repo)
         release_target, main_target = resolve_targets(source_dir, head_ref, local_checkout)
     except BuildError as error:
         print(f"fetching source failed: {error}")
-        return _record_infra_failure(settings, run_dir, [f"fetching source: {error}"])
+        return _record_infra_failure(settings, run_dir, [f"fetching source: {error}"], track)
     if local_checkout is not None and has_uncommitted_changes(local_checkout):
         print(f"warning: {local_checkout} has uncommitted changes; only commits are built")
     print(
@@ -232,7 +247,11 @@ def run_nightly(
     record_and_evaluate(
         settings,
         run_dir,
-        [sync_record(run_dir.name, summary["finished_at"], result, bitcoind) for result in results],
+        [
+            sync_record(run_dir.name, summary["finished_at"], result, bitcoind, track)
+            for result in results
+        ],
+        track,
     )
     regressions = [result for result in results if result.verdict not in (PASS, SKIPPED)]
     return EXIT_REGRESSION if regressions else EXIT_OK
