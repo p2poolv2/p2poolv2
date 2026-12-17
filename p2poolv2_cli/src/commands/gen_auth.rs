@@ -24,6 +24,10 @@ fn generate_password() -> String {
 
 /// Execute the gen-auth command
 pub fn execute(username: String, password: Option<String>) -> Result<(), Box<dyn Error>> {
+    if username.contains(':') {
+        return Err("Username must not contain ':'".into());
+    }
+
     // Determine password (generate, prompt, or use provided)
     let password = match password {
         None => generate_password(),
@@ -85,5 +89,11 @@ mod tests {
         // Smoke test: execute should not fail with custom password
         let result = execute("testuser".to_string(), Some("mypassword123".to_string()));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_execute_rejects_username_with_colon() {
+        let error = execute("pool:admin".to_string(), Some("secret".to_string())).unwrap_err();
+        assert_eq!(error.to_string(), "Username must not contain ':'");
     }
 }
