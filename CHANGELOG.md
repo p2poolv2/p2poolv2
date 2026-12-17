@@ -7,10 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
+## [v0.20.0] - 2026-12-17
 
-- Updated `snow` to 0.10.3 for a handshake error rollback that did not
-  restore the cipher state (RUSTSEC-2026-0626).
+This release adds an optional TLS listener for stratum and reports
+peer round trip times in the `/peers` API. It has no store migration
+and no share chain consensus change, so nodes do not all have to
+upgrade at the same time.
+
+Building from source now needs Rust 1.89 or newer.
+
+### Added
+
+- Optional stratum TLS listener for `stratum+ssl://` on a second
+  port, next to the plain stratum port. Set `tls_port`,
+  `tls_cert_path` and `tls_key_path` in `[stratum]` (all three or
+  none). The certificate and key are loaded and checked at startup
+  and reloaded when their contents change, checked every 60 seconds.
+- The `/peers` API endpoint returns
+  `latest_round_trip_time_milliseconds` and
+  `smoothed_round_trip_time_milliseconds` for each peer, from the
+  ping every 30 seconds, or `null` before the first successful ping.
+- Peer connection close logs give the cause: active close, keep-alive
+  timeout, or the I/O error kind.
 
 ### Changed
 
@@ -21,9 +39,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   /etc/resolv.conf, instead of the system getaddrinfo.
 - The minimum supported Rust version is now 1.89, required by `aes`
   0.9.4, which the `snow` update pulls in.
+- In Hydrapool mode the coinbase leaves out the share commitment
+  OP_RETURN and its zero-value padding output, which Hydrapool does
+  not use. The P2Poolv2 coinbase is unchanged.
+- The API server, plain stratum, stratum TLS and Electrum accept a
+  hostname and bind every address it resolves to, so a hostname with
+  both IPv4 and IPv6 addresses serves clients on both. The API server
+  earlier accepted only an IPv4 address and panicked on anything else.
+- `network.dial_timeout_secs` now limits the whole connection setup.
+  Earlier a fixed 10 second libp2p timeout applied first, so values
+  above 10 had no effect. The default stays 10 seconds.
+- Stale-tip sync retries rotate through every connected peer in turn.
+  Earlier the peer was picked from the clock, so with some peer counts
+  only one or two peers were ever asked.
+- P2P messages with bytes left over after the decoded message are
+  rejected.
+- Config loading rejects a zero stratum start, minimum or maximum
+  difficulty, a minimum difficulty above the maximum, a start
+  difficulty outside the minimum and maximum, and a zero
+  `max_requests_per_second`.
+- A bitcoind `submitblock` rejection, such as `high-hash`, is logged
+  as a failure with bitcoind's reason instead of as a successful
+  submission.
+- The CLI `gen-auth` command rejects usernames containing a colon,
+  which basic authentication cannot carry.
 
 ### Fixed
 
+- A peer listed more than once in `network.dial_peers` is dialed and
+  retried once instead of once per entry.
+- The node exits with an error instead of panicking when the
+  `[stratum]` section is invalid, when it cannot listen on the P2P
+  address, when the log file cannot be opened, or when bitcoind
+  returns a non-numeric `getdifficulty` result. An invalid
+  `[stratum]` section is now reported before the store is opened.
+- The sim prints config load errors on stderr instead of exiting
+  silently.
+- The Nix package includes the static assets and genesis files.
 - A candidate chain reorg that forked from the confirmed chain left the
   blocks it replaced marked as candidates. A later reorg could then
   start from one of them, leaving the candidate chain unlinked and
@@ -33,6 +85,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already have it are not repaired; resync to fix them. Stale
   candidate marks in existing stores stop mattering once they fall
   below the prune target.
+
+### Security
+
+- Updated `snow` to 0.10.3 for a handshake error rollback that did not
+  restore the cipher state (RUSTSEC-2026-0626).
+- Updated `serde_json` to 1.0.157 for a published vulnerability.
 
 ## [v0.19.1] - 2026-11-30
 
@@ -1571,7 +1629,8 @@ and existing share chain stores must be cleared.
 
 We used tags like hydrapool.v0.x.0 and we didn't keep a changelog.
 
-[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.20.0...HEAD
+[v0.20.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.1...v0.20.0
 [v0.19.1]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.0...v0.19.1
 [v0.19.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.18.0...v0.19.0
 [v0.18.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.17.0...v0.18.0
