@@ -196,9 +196,11 @@ where
 ///
 /// Only the store reads run on a blocking thread, over a copy of the
 /// subscribed scripthashes; the session compares the statuses afterwards.
-/// A failed store read is logged and writes nothing, leaving the session's
-/// statuses as they were, so the next tip change retries; a failed
-/// blocking task or write closes the connection.
+/// A failed store read, a failed blocking task or a failed write closes
+/// the connection. Electrum has no error notification, so closing is how
+/// the client learns its statuses may be stale: a wallet reconnects and
+/// resubscribes, which reads every status afresh and answers a scripthash
+/// whose history still cannot be read with an error.
 async fn send_scripthash_notifications<W>(
     writer: &mut W,
     session: &mut Session,
@@ -222,8 +224,10 @@ where
             open
         }
         Ok(Err(error)) => {
-            warn!("Electrum connection {client_address} scripthash status read failed: {error}");
-            true
+            warn!(
+                "Electrum connection {client_address} scripthash status read failed, closing: {error}"
+            );
+            false
         }
         Err(join_error) => {
             error!(
@@ -254,13 +258,15 @@ where
 mod tests {
     use super::*;
     use crate::methods::blockchain::scripthash::scripthash_status;
+    use crate::protocol::INTERNAL_ERROR;
     use crate::test_utils::{build_current_test_chain, electrum_scripthash, spawn_test_connection};
     use crate::tip::{Tip, read_tip};
+    use bitcoin::ScriptBuf;
     use bitcoin::consensus::encode::serialize_hex;
     use p2poolv2_lib::store::script_history::script_hash;
     use p2poolv2_lib::test_utils::{
         TestShareBlockBuilder, build_confirmed_test_chain, confirm_test_block, funding_outpoint,
-        setup_test_chain_store_handle, test_funding_transaction,
+        make_test_share_program, setup_test_chain_store_handle, test_funding_transaction,
     };
     use serde_json::json;
     use std::io;
@@ -564,6 +570,69 @@ mod tests {
                 "method": "blockchain.scripthash.subscribe",
                 "params": [scripthash, new_status],
             })
+        );
+    }
+
+    /// A status that can no longer be read must not leave the wallet holding
+    /// a stale status on an open connection. Electrum has no error
+    /// notification, so the connection closes, and the wallet's resubscribe
+    /// is answered with an error for the unreadable scripthash only.
+    #[tokio::test]
+    async fn failed_status_read_closes_connection() {
+        let (chain_store_handle, _store_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_current_test_chain(&chain_store_handle, 2).await;
+        let payout_script = &blocks[1].transactions[0].0.output[0].script_pubkey;
+        let scripthash = electrum_scripthash(payout_script);
+        let (tip_sender, tip_receiver) =
+            watch::channel(Some(Arc::new(read_tip(&chain_store_handle).unwrap())));
+        let (mut client, handler) = spawn_test_connection(
+            chain_store_handle.clone(),
+            tip_receiver.clone(),
+            CancellationToken::new(),
+        );
+        let subscribe = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.scripthash.subscribe","params":["{scripthash}"]}}"#
+        );
+        assert!(client.call(&subscribe).await["result"].is_string());
+
+        //* Make the subscribed history unreadable, then publish a new tip
+        //* so the connection reads the status again.
+        chain_store_handle
+            .store_handle()
+            .store()
+            .put_invalid_script_history_row(&script_hash(payout_script))
+            .unwrap();
+        let next_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(blocks[2].block_hash().to_string())
+            .time(blocks[2].header.time + 1)
+            .add_transaction(test_funding_transaction(funding_outpoint(&blocks[2]), 3))
+            .build();
+        confirm_test_block(&chain_store_handle, &next_block).await;
+        tip_sender.send_replace(Some(Arc::new(read_tip(&chain_store_handle).unwrap())));
+
+        //* The failed read closes the connection rather than leaving it open
+        //* with nothing sent.
+        let line = timeout(TEST_TIMEOUT, client.read_line())
+            .await
+            .expect("connection should close after a failed status read")
+            .unwrap();
+        assert_eq!(line, None);
+        timeout(TEST_TIMEOUT, handler).await.unwrap().unwrap();
+
+        //* The reconnecting wallet gets an error for the unreadable
+        //* scripthash, and can still subscribe to another.
+        let (mut reconnected, _handler) =
+            spawn_test_connection(chain_store_handle, tip_receiver, CancellationToken::new());
+        let resubscribed = reconnected.call(&subscribe).await;
+        assert_eq!(resubscribed["error"]["code"], json!(INTERNAL_ERROR));
+        let unused_script = ScriptBuf::new_witness_program(&make_test_share_program(2));
+        let other_subscribe = format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"blockchain.scripthash.subscribe","params":["{}"]}}"#,
+            electrum_scripthash(&unused_script)
+        );
+        assert_eq!(
+            reconnected.call(&other_subscribe).await,
+            json!({"jsonrpc": "2.0", "id": 4, "result": null})
         );
     }
 
