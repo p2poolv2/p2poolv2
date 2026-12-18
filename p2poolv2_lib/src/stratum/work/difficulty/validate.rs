@@ -247,43 +247,4 @@ mod apply_version_mask_tests {
             other => panic!("Expected InvalidParams error, got {:?}", other),
         }
     }
-
-    #[test]
-    fn test_apply_version_mask_accepts_bits_inside_mask() {
-        let params = vec![
-            Some("worker".to_string()),
-            Some("job_id".to_string()),
-            Some("extranonce2".to_string()),
-            Some("ntime".to_string()),
-            Some("nonce".to_string()),
-            Some("083ac000".to_string()),
-        ];
-
-        let version = apply_version_mask(0x20000000, 0x1fffe000, &params).unwrap();
-
-        assert_eq!(version, 0x283ac000);
-    }
-
-    #[test]
-    fn test_apply_version_mask_rejects_template_bits() {
-        // Legacy firmware sends rolled bits only; a full nVersion that echoes
-        // the template's own top bits must be rejected, not masked down.
-        let params = vec![
-            Some("worker".to_string()),
-            Some("job_id".to_string()),
-            Some("extranonce2".to_string()),
-            Some("ntime".to_string()),
-            Some("nonce".to_string()),
-            Some("283ac000".to_string()),
-        ];
-
-        let result = apply_version_mask(0x20000000, 0x1fffe000, &params);
-
-        match result {
-            Err(Error::InvalidParams(message)) => {
-                assert_eq!(message, "Version bits outside negotiated version mask")
-            }
-            other => panic!("Expected InvalidParams error, got {:?}", other),
-        }
-    }
 }

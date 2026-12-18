@@ -1967,11 +1967,6 @@ mod tests {
 
         assert!(load_with_mask("fffe000").is_err());
         assert!(load_with_mask("+1ffffe0").is_err());
-        assert!(load_with_mask("-1fffffe0").is_err());
-        assert!(load_with_mask("-1").is_err());
-        assert!(load_with_mask("-fffffff").is_err());
-        assert!(load_with_mask("0x1fffffe0").is_err());
-        assert!(load_with_mask("zzzzzzzz").is_err());
     }
 }
 

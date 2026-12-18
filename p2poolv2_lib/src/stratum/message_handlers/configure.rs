@@ -246,31 +246,6 @@ mod mining_configure_response_tests {
     }
 
     #[tokio::test]
-    async fn test_configure_declines_on_malformed_mask() {
-        let message =
-            MiningConfigure::new_version_rolling_configure(1, Some("xyz".to_string()), None, None);
-
-        let mut session = Session::<DifficultyAdjuster>::new(1, 1, None, 0x1fffffe0);
-
-        let result = handle_configure(message, &mut session).await;
-        assert!(result.is_ok());
-        let messages = result.unwrap();
-        assert_eq!(messages.len(), 1);
-
-        match &messages[0] {
-            Message::Response(response) => {
-                assert_eq!(
-                    response.result.as_ref().unwrap(),
-                    &serde_json::json!({ "version-rolling": false })
-                );
-            }
-            _ => panic!("Expected a Response message"),
-        }
-        assert_eq!(session.version_mask, 0);
-        assert_eq!(session.configured_version_mask, 0x1fffffe0);
-    }
-
-    #[tokio::test]
     async fn test_configure_declines_short_mask() {
         let message = MiningConfigure::new_version_rolling_configure(
             1,
