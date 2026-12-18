@@ -59,8 +59,11 @@ fn check_enonce2_length(enonce2: &str) -> Result<(), Error> {
     }
 }
 
-/// Applies version mask received with submission, if the version_bits is compatible with version_mask from session
-/// If params don't include version_bits, it returns the original header version
+/// Composes the submitted version_bits into the header version with the
+/// session's negotiated mask. A submit whose version_bits fall outside the
+/// negotiated mask is rejected (`version_bits & ~mask == 0` must hold, the
+/// BIP 310 subset requirement). If params don't include version_bits, it
+/// returns the original header version.
 fn apply_version_mask(
     header_version: i32,
     version_mask: i32,
@@ -77,6 +80,11 @@ fn apply_version_mask(
                 .try_into()
                 .map_err(|_| Error::InvalidParams("Invalid version bits length".into()))?,
         );
+        if bits & !version_mask != 0 {
+            return Err(Error::InvalidParams(
+                "Version bits outside negotiated version mask".into(),
+            ));
+        }
         Ok((header_version & !version_mask) | (bits & version_mask))
     } else {
         Ok(header_version)
@@ -212,5 +220,31 @@ mod tests {
     #[test]
     fn test_check_enonce2_length_rejects_long_enonce2() {
         assert!(check_enonce2_length("000000000000000000").is_err());
+    }
+}
+
+#[cfg(test)]
+mod apply_version_mask_tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_version_mask_rejects_bits_outside_mask() {
+        let params = vec![
+            Some("worker".to_string()),
+            Some("job_id".to_string()),
+            Some("extranonce2".to_string()),
+            Some("ntime".to_string()),
+            Some("nonce".to_string()),
+            Some("00000001".to_string()),
+        ];
+
+        let result = apply_version_mask(0x20000000, 0x1fffe000, &params);
+
+        match result {
+            Err(Error::InvalidParams(message)) => {
+                assert_eq!(message, "Version bits outside negotiated version mask")
+            }
+            other => panic!("Expected InvalidParams error, got {:?}", other),
+        }
     }
 }
