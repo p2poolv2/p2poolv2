@@ -2,7 +2,7 @@
   description = "P2Poolv2 - Peer to peer mining pool for bitcoin";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/nixos-26.05";
+    nixpkgs.url = "nixpkgs/nixpkgs-26.11";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
