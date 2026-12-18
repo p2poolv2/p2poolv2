@@ -42,8 +42,8 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_stream::StreamExt;
-use tokio_util::codec::{FramedRead, LinesCodec};
-use tracing::{debug, error, info};
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use tracing::{Level, debug, error, info};
 
 // A struct to represent a Stratum server configuration
 // This struct contains the port and address of the Stratum server
@@ -840,7 +840,10 @@ where
                         }
                     }
                     Some(Err(e)) => {
-                        error!("Error reading line from {}: {}", addr, e);
+                        match read_error_level(&e) {
+                            Level::DEBUG => debug!("Error reading line from {}: {}", addr, e),
+                            _ => error!("Error reading line from {}: {}", addr, e),
+                        }
                         result = Err(Box::new(e));
                         break;
                     }
@@ -873,6 +876,23 @@ where
         )
         .await;
     result
+}
+
+/// Log level for an error reading a line from a miner.
+///
+/// A miner that drops its connection is normal, so the disconnect kinds
+/// are debug. Any other read error is an error.
+fn read_error_level(error: &LinesCodecError) -> Level {
+    match error {
+        LinesCodecError::MaxLineLengthExceeded => Level::ERROR,
+        LinesCodecError::Io(io_error) => match io_error.kind() {
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => Level::DEBUG,
+            _ => Level::ERROR,
+        },
+    }
 }
 
 /// Write one newline terminated stratum message and flush it.
@@ -1537,6 +1557,42 @@ mod stratum_server_tests {
             !worker.active,
             "a reset after authorize should mark the worker inactive"
         );
+    }
+
+    #[test]
+    fn test_read_error_level_connection_reset_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_connection_aborted_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::ConnectionAborted));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_broken_pipe_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_unexpected_eof_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_line_too_long_is_error() {
+        let error = LinesCodecError::MaxLineLengthExceeded;
+        assert_eq!(read_error_level(&error), Level::ERROR);
+    }
+
+    #[test]
+    fn test_read_error_level_other_io_error_is_error() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(read_error_level(&error), Level::ERROR);
     }
 
     #[tokio::test]
