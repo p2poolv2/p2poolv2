@@ -43,7 +43,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
-use tracing::{Level, debug, error, info};
+use tracing::{Level, debug, error, info, warn};
 
 // A struct to represent a Stratum server configuration
 // This struct contains the port and address of the Stratum server
@@ -842,6 +842,7 @@ where
                     Some(Err(e)) => {
                         match read_error_level(&e) {
                             Level::DEBUG => debug!("Error reading line from {}: {}", addr, e),
+                            Level::WARN => warn!("Error reading line from {}: {}", addr, e),
                             _ => error!("Error reading line from {}: {}", addr, e),
                         }
                         result = Err(Box::new(e));
@@ -881,15 +882,18 @@ where
 /// Log level for an error reading a line from a miner.
 ///
 /// A miner that drops its connection is normal, so the disconnect kinds
-/// are debug. Any other read error is an error.
+/// are debug. A line over the length limit or a line that is not UTF-8 is
+/// bad input from the miner, so it is a warning. Any other read error is
+/// an error.
 fn read_error_level(error: &LinesCodecError) -> Level {
     match error {
-        LinesCodecError::MaxLineLengthExceeded => Level::ERROR,
+        LinesCodecError::MaxLineLengthExceeded => Level::WARN,
         LinesCodecError::Io(io_error) => match io_error.kind() {
             io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::UnexpectedEof => Level::DEBUG,
+            io::ErrorKind::InvalidData => Level::WARN,
             _ => Level::ERROR,
         },
     }
@@ -1584,9 +1588,18 @@ mod stratum_server_tests {
     }
 
     #[test]
-    fn test_read_error_level_line_too_long_is_error() {
+    fn test_read_error_level_line_too_long_is_warn() {
         let error = LinesCodecError::MaxLineLengthExceeded;
-        assert_eq!(read_error_level(&error), Level::ERROR);
+        assert_eq!(read_error_level(&error), Level::WARN);
+    }
+
+    #[test]
+    fn test_read_error_level_invalid_utf8_is_warn() {
+        let error = LinesCodecError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unable to decode input as UTF8",
+        ));
+        assert_eq!(read_error_level(&error), Level::WARN);
     }
 
     #[test]
