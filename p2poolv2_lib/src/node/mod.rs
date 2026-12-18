@@ -579,7 +579,7 @@ impl Node {
                 error,
                 connection_id,
             } => {
-                error!(
+                debug!(
                     "Failed to connect to peer: {peer_id:?}, error: {error}, connection_id: {connection_id}"
                 );
                 self.peer_reconnector
