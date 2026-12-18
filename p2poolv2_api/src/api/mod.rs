@@ -6,4 +6,7 @@ mod auth;
 pub mod endpoints;
 pub mod error;
 pub mod server;
+pub(crate) mod store_read;
+#[cfg(test)]
+pub(crate) mod test_utils;
 pub(crate) mod websocket;

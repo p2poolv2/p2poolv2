@@ -4,6 +4,10 @@
 
 use crate::api::endpoints;
 use crate::api::error::ApiError;
+use crate::api::store_read::{
+    MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT, StoreReadLimit, run_store_read,
+    run_store_read_json,
+};
 use crate::api::{auth::auth_middleware, websocket::websocket_handler};
 use axum::{
     Extension, Json, Router,
@@ -18,7 +22,7 @@ use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::stratum::work::tracker::{JobTracker, parse_coinbase};
 use p2poolv2_lib::utils::tcp_listener::bind_tcp_listeners;
 use p2poolv2_lib::{
-    accounting::{payout::simple_pplns::SimplePplnsShare, stats::metrics::MetricsHandle},
+    accounting::stats::metrics::MetricsHandle,
     config::{ApiConfig, Chain},
     shares::chain::chain_store_handle::ChainStoreHandle,
     store::found_block::FoundBlock,
@@ -43,6 +47,8 @@ pub(crate) struct AppState {
     pub(crate) monitoring_event_sender: MonitoringEventSender,
     pub(crate) auth_user: Option<String>,
     pub(crate) auth_token: Option<String>,
+    /// Read slots that keep store reads off the node's tokio workers.
+    pub(crate) store_reads: StoreReadLimit,
 }
 
 /// Stores application config values that don't change across requests
@@ -187,6 +193,7 @@ pub async fn start_api_server(
         monitoring_event_sender,
         auth_user: config.auth_user.clone(),
         auth_token: config.auth_token.clone(),
+        store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
     });
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -262,39 +269,58 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
         exposition.push_str(&format!("network_difficulty {network_difficulty}\n"));
     }
 
-    // Cumulative confirmed sharechain work at the tip. Read live from the store
-    // so it is reorg- and restart-safe (it always reflects the canonical
-    // confirmed chain). Pool hashrate on Grafana is rate(sharechain_work_total),
-    // since chain work is measured in expected hashes.
-    //
-    // Only emitted while the chain is current. During sync the confirmed tip
-    // advances by the whole backlog in a short wall-clock window, which would
-    // make rate() report replay speed as an inflated hashrate. Suppressing the
-    // sample during sync leaves a gap instead; Prometheus staleness then keeps
-    // rate() from bridging the sync jump when work resumes.
-    if state.chain_store_handle.is_current()
-        && let Ok(total_work) = state.chain_store_handle.get_total_work()
-    {
-        exposition.push_str(
-                "# HELP sharechain_work_total Cumulative confirmed sharechain work in expected hashes; pool hashrate is rate() of this\n",
-            );
-        exposition.push_str("# TYPE sharechain_work_total counter\n");
-        exposition.push_str(&format!(
-            "sharechain_work_total {}\n",
-            work_to_f64(total_work)
-        ));
-    }
+    //* Both store-backed series come from one gated read on a blocking
+    //* thread. When the API is at its read limit the scrape still answers,
+    //* without these series, like the P2P health timeout below.
+    let chain_store_handle = state.chain_store_handle.clone();
+    let store_series = run_store_read(&state.store_reads, move || {
+        let total_work = chain_store_handle
+            .is_current()
+            .then(|| chain_store_handle.get_total_work());
+        Ok((total_work, chain_store_handle.get_found_blocks()))
+    })
+    .await;
 
-    // Found bitcoin blocks are read live from the store, where they are
-    // recorded on confirmation. Not gated on is_current: the list is derived
-    // from the share chain and timestamped with bitcoin header times, so it is
-    // correct during sync and the same on every node.
-    match state.chain_store_handle.get_found_blocks() {
-        Ok(found_blocks) => exposition.push_str(&found_blocks_exposition(
-            &found_blocks,
-            state.app_config.chain,
-        )),
-        Err(error) => warn!("Failed to read found blocks for /metrics: {error}"),
+    match store_series {
+        Ok((total_work, found_blocks)) => {
+            // Cumulative confirmed sharechain work at the tip. Read live from the store
+            // so it is reorg- and restart-safe (it always reflects the canonical
+            // confirmed chain). Pool hashrate on Grafana is rate(sharechain_work_total),
+            // since chain work is measured in expected hashes.
+            //
+            // Only emitted while the chain is current. During sync the confirmed tip
+            // advances by the whole backlog in a short wall-clock window, which would
+            // make rate() report replay speed as an inflated hashrate. Suppressing the
+            // sample during sync leaves a gap instead; Prometheus staleness then keeps
+            // rate() from bridging the sync jump when work resumes.
+            match total_work {
+                Some(Ok(total_work)) => {
+                    exposition.push_str(
+                        "# HELP sharechain_work_total Cumulative confirmed sharechain work in expected hashes; pool hashrate is rate() of this\n",
+                    );
+                    exposition.push_str("# TYPE sharechain_work_total counter\n");
+                    exposition.push_str(&format!(
+                        "sharechain_work_total {}\n",
+                        work_to_f64(total_work)
+                    ));
+                }
+                Some(Err(error)) => warn!("Failed to read total work for /metrics: {error}"),
+                None => {}
+            }
+
+            // Found bitcoin blocks are read live from the store, where they are
+            // recorded on confirmation. Not gated on is_current: the list is derived
+            // from the share chain and timestamped with bitcoin header times, so it is
+            // correct during sync and the same on every node.
+            match found_blocks {
+                Ok(found_blocks) => exposition.push_str(&found_blocks_exposition(
+                    &found_blocks,
+                    state.app_config.chain,
+                )),
+                Err(error) => warn!("Failed to read found blocks for /metrics: {error}"),
+            }
+        }
+        Err(error) => warn!("Skipped store-backed series for /metrics: {error}"),
     }
 
     match tokio::time::timeout(P2P_HEALTH_TIMEOUT, state.node_handle.get_p2p_health()).await {
@@ -424,10 +450,13 @@ async fn unblock_ip(
 /// Returns PPLNS shares with optional time filtering and limit. The
 /// `start_time` and `end_time` query parameters are unix seconds; axum
 /// rejects non-numeric values with 400 before this handler runs.
+///
+/// Reads the store on a blocking thread and answers 503 when the API
+/// is at its store read limit.
 async fn pplns_shares(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PplnsQuery>,
-) -> Result<Json<Vec<SimplePplnsShare>>, ApiError> {
+) -> Result<Response, ApiError> {
     let limit = query.limit.unwrap_or(100);
 
     if !(1..=endpoints::MAX_NUM_SHARES_IN_RESPONSE).contains(&limit) {
@@ -456,13 +485,15 @@ async fn pplns_shares(
         ));
     }
 
-    let shares = state.chain_store_handle.get_pplns_shares_filtered(
-        Some(limit as usize),
-        Some(start_time),
-        Some(end_time),
-    );
-
-    Ok(Json(shares))
+    let chain_store_handle = state.chain_store_handle.clone();
+    run_store_read_json(&state.store_reads, move || {
+        Ok(chain_store_handle.get_pplns_shares_filtered(
+            Some(limit as usize),
+            Some(start_time),
+            Some(end_time),
+        ))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -521,6 +552,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir)
     }
@@ -534,6 +566,35 @@ mod tests {
 
         assert!(exposition.contains("# TYPE p2p_connected_peers gauge\np2p_connected_peers 0\n"));
         assert!(exposition.contains("p2p_connections_closed_unresponsive_total 0\n"));
+    }
+
+    #[tokio::test]
+    async fn test_metrics_omits_store_series_when_store_reads_saturated() {
+        let node_handle = NodeHandle::new_for_test();
+        let (state, _temp_dir) = build_test_state(node_handle).await;
+        state
+            .chain_store_handle
+            .init_or_setup_genesis(TestShareBlockBuilder::new().nonce(0xe9695791).build())
+            .await
+            .unwrap();
+
+        //* One read slot with a short wait, held by the test, as when the
+        //* API is already serving its limit of reads.
+        let mut saturated_state = (*state).clone();
+        saturated_state.store_reads = StoreReadLimit::new(1, Duration::from_millis(10));
+        let _held = saturated_state
+            .store_reads
+            .permits()
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let exposition = metrics(State(Arc::new(saturated_state))).await;
+
+        //* The scrape still answers with the series that need no store
+        //* read, and leaves out the found blocks series it could not read.
+        assert!(exposition.contains("p2p_connected_peers 0\n"));
+        assert!(!exposition.contains("bitcoin_blocks_found_total"));
     }
 
     #[test]
@@ -804,6 +865,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
 
         let response_body = metrics(State(state)).await;
@@ -914,6 +976,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: Some(username.to_string()),
             auth_token: Some(token),
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir, base64_credentials)
     }
@@ -1078,6 +1141,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
 
         let app = build_router(state.clone(), state.app_config.clone());

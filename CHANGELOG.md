@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- REST API handlers read the store and serialise their responses on
+  blocking threads, at most four at a time, so API traffic no longer
+  holds the tokio workers that process shares. A request that waits
+  more than two seconds for a read slot gets 503 with `Retry-After`.
+  `/metrics` leaves out its store-backed series instead, and `/health`
+  is never limited.
+
 ## [v0.20.0] - 2026-12-17
 
 This release adds an optional TLS listener for stratum and reports

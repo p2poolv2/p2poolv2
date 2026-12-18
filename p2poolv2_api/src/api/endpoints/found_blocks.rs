@@ -4,9 +4,10 @@
 
 use crate::api::error::ApiError;
 use crate::api::server::AppState;
+use crate::api::store_read::run_store_read_json;
 use axum::{
-    Json,
     extract::{Query, State},
+    response::Response,
 };
 use p2poolv2_lib::store::found_block::FoundBlock;
 use serde::{Deserialize, Serialize};
@@ -69,10 +70,13 @@ pub struct FoundBlocksResponse {
 /// Found blocks are recorded when the share carrying them is confirmed
 /// and are never deleted, so the list includes blocks that may since
 /// have been orphaned on the bitcoin chain.
+///
+/// Reads the store on a blocking thread and answers 503 when the API
+/// is at its store read limit.
 pub(crate) async fn found_blocks(
     State(state): State<Arc<AppState>>,
     Query(query): Query<FoundBlocksQuery>,
-) -> Result<Json<FoundBlocksResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let num = query.num.unwrap_or(10);
 
     if !(1..=MAX_NUM_FOUND_BLOCKS_IN_RESPONSE).contains(&num) {
@@ -81,29 +85,37 @@ pub(crate) async fn found_blocks(
         )));
     }
 
-    let latest_found_blocks = state
-        .chain_store_handle
-        .get_latest_found_blocks(num as usize, MAX_FOUND_BLOCKS_SCAN)
-        .map_err(|error| ApiError::ServerError(format!("Failed to get found blocks: {error}")))?;
+    let chain_store_handle = state.chain_store_handle.clone();
+    let network_name = state.app_config.chain.as_str();
+    run_store_read_json(&state.store_reads, move || {
+        let latest_found_blocks = chain_store_handle
+            .get_latest_found_blocks(num as usize, MAX_FOUND_BLOCKS_SCAN)
+            .map_err(|error| {
+                ApiError::ServerError(format!("Failed to get found blocks: {error}"))
+            })?;
 
-    let found_blocks = latest_found_blocks
-        .found_blocks
-        .iter()
-        .map(FoundBlockResponse::from)
-        .collect();
+        let found_blocks = latest_found_blocks
+            .found_blocks
+            .iter()
+            .map(FoundBlockResponse::from)
+            .collect();
 
-    Ok(Json(FoundBlocksResponse {
-        network: state.app_config.chain.as_str(),
-        total: latest_found_blocks.counted,
-        total_capped: latest_found_blocks.scan_limit_reached,
-        found_blocks,
-    }))
+        Ok(FoundBlocksResponse {
+            network: network_name,
+            total: latest_found_blocks.counted,
+            total_capped: latest_found_blocks.scan_limit_reached,
+            found_blocks,
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::server::{AppConfig, AppState};
+    use crate::api::store_read::{MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT, StoreReadLimit};
+    use crate::api::test_utils::response_json;
     use axum::extract::{Query, State};
     use bitcoin::Network;
     use bitcoin::blockdata::constants::genesis_block;
@@ -135,6 +147,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir)
     }
@@ -169,12 +182,12 @@ mod tests {
         let (state, _temp_dir) = build_test_state(node_handle).await;
 
         let query = FoundBlocksQuery { num: None };
-        let response = found_blocks(State(state), Query(query)).await.unwrap().0;
+        let response = response_json(found_blocks(State(state), Query(query)).await.unwrap()).await;
 
-        assert_eq!(response.network, "signet");
-        assert_eq!(response.total, 0);
-        assert!(!response.total_capped);
-        assert!(response.found_blocks.is_empty());
+        assert_eq!(response["network"], "signet");
+        assert_eq!(response["total"], 0);
+        assert_eq!(response["total_capped"], false);
+        assert!(response["found_blocks"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -239,24 +252,27 @@ mod tests {
         state.chain_store_handle.organise_block().await.unwrap();
 
         let query = FoundBlocksQuery { num: Some(1) };
-        let response = found_blocks(State(state), Query(query)).await.unwrap().0;
+        let response = response_json(found_blocks(State(state), Query(query)).await.unwrap()).await;
 
-        assert_eq!(response.total, 2);
-        assert!(!response.total_capped);
-        assert_eq!(response.found_blocks.len(), 1);
-        let newest = &response.found_blocks[0];
-        assert_eq!(newest.bitcoin_height, 101);
+        assert_eq!(response["total"], 2);
+        assert_eq!(response["total_capped"], false);
+        assert_eq!(response["found_blocks"].as_array().unwrap().len(), 1);
+        let newest = &response["found_blocks"][0];
+        assert_eq!(newest["bitcoin_height"], 101);
         assert_eq!(
-            newest.bitcoin_blockhash,
+            newest["bitcoin_blockhash"],
             second_share.header.bitcoin_header.block_hash().to_string()
         );
         assert_eq!(
-            newest.share_blockhash,
+            newest["share_blockhash"],
             second_share.block_hash().to_string()
         );
-        assert_eq!(newest.bitcoin_time, second_share.header.bitcoin_header.time);
         assert_eq!(
-            newest.miner_bitcoin_address,
+            newest["bitcoin_time"],
+            second_share.header.bitcoin_header.time
+        );
+        assert_eq!(
+            newest["miner_bitcoin_address"],
             second_share.header.miner_bitcoin_address.to_string()
         );
     }

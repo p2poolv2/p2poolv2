@@ -5,9 +5,10 @@
 use crate::api::endpoints::MAX_NUM_SHARES_IN_RESPONSE;
 use crate::api::error::ApiError;
 use crate::api::server::AppState;
+use crate::api::store_read::run_store_read_json;
 use axum::{
-    Json,
     extract::{Query, State},
+    response::Response,
 };
 use p2poolv2_lib::address_display::DagEntryDisplay;
 use serde::{Deserialize, Serialize};
@@ -35,11 +36,13 @@ pub struct DagResponse {
 /// Unlike /shares and /candidates which only return confirmed or candidate
 /// chain entries, this returns every block at each height regardless of
 /// status (Confirmed, Candidate, HeaderValid, etc.).
+///
+/// Reads the store on a blocking thread and answers 503 when the API
+/// is at its store read limit.
 pub(crate) async fn dag(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DagQuery>,
-) -> Result<Json<DagResponse>, ApiError> {
-    let chain_store_handle = &state.chain_store_handle;
+) -> Result<Response, ApiError> {
     let num = query.num.unwrap_or(10);
 
     if !(1..=MAX_NUM_SHARES_IN_RESPONSE).contains(&num) {
@@ -48,50 +51,58 @@ pub(crate) async fn dag(
         )));
     }
 
-    let confirmed_height = chain_store_handle
-        .get_tip_height()
-        .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?;
-    let candidate_height = chain_store_handle
-        .get_candidate_tip_height()
-        .map_err(|error| {
-            ApiError::ServerError(format!("Failed to get candidate tip height: {error}"))
-        })?;
+    let chain_store_handle = state.chain_store_handle.clone();
+    let network = state.app_config.network();
+    let requested_to = query.to;
+    run_store_read_json(&state.store_reads, move || {
+        let confirmed_height = chain_store_handle
+            .get_tip_height()
+            .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?;
+        let candidate_height = chain_store_handle
+            .get_candidate_tip_height()
+            .map_err(|error| {
+                ApiError::ServerError(format!("Failed to get candidate tip height: {error}"))
+            })?;
 
-    let max_height = match (confirmed_height, candidate_height) {
-        (Some(confirmed), Some(candidate)) => confirmed.max(candidate),
-        (Some(confirmed), None) => confirmed,
-        (None, Some(candidate)) => candidate,
-        (None, None) => {
-            return Err(ApiError::ServerError(
-                "No confirmed or candidate chain found".to_string(),
-            ));
-        }
-    };
+        let max_height = match (confirmed_height, candidate_height) {
+            (Some(confirmed), Some(candidate)) => confirmed.max(candidate),
+            (Some(confirmed), None) => confirmed,
+            (None, Some(candidate)) => candidate,
+            (None, None) => {
+                return Err(ApiError::ServerError(
+                    "No confirmed or candidate chain found".to_string(),
+                ));
+            }
+        };
 
-    let to_height = match query.to {
-        Some(height) if height > max_height => max_height,
-        Some(height) => height,
-        None => max_height,
-    };
+        let to_height = match requested_to {
+            Some(height) if height > max_height => max_height,
+            Some(height) => height,
+            None => max_height,
+        };
 
-    let from_height = to_height.saturating_sub(num.saturating_sub(1));
+        let from_height = to_height.saturating_sub(num.saturating_sub(1));
 
-    let entries = chain_store_handle
-        .store_handle()
-        .store()
-        .query_dag(from_height, to_height);
+        let entries = chain_store_handle
+            .store_handle()
+            .store()
+            .query_dag(from_height, to_height);
 
-    Ok(Json(DagResponse {
-        from_height,
-        to_height,
-        entries: DagEntryDisplay::from_dag_entries(&entries, Some(state.app_config.network())),
-    }))
+        Ok(DagResponse {
+            from_height,
+            to_height,
+            entries: DagEntryDisplay::from_dag_entries(&entries, Some(network)),
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::server::{AppConfig, AppState};
+    use crate::api::store_read::{MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT, StoreReadLimit};
+    use crate::api::test_utils::response_json;
     use axum::extract::{Query, State};
     use bitcoin::Network;
     use p2poolv2_lib::accounting::stats::metrics;
@@ -123,6 +134,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir)
     }
@@ -174,14 +186,17 @@ mod tests {
 
         let result = dag(State(state), query).await;
         assert!(result.is_ok());
-        let response = result.unwrap().0;
-        assert_eq!(response.from_height, 0);
-        assert_eq!(response.to_height, 0);
-        assert_eq!(response.entries.len(), 1);
-        assert_eq!(response.entries[0].blockhash, genesis.block_hash());
-        assert_eq!(response.entries[0].validation_status, "HeaderValid");
-        assert_eq!(response.entries[0].chain, "Confirmed");
-        assert!(response.entries[0].has_block_data);
+        let response = response_json(result.unwrap()).await;
+        assert_eq!(response["from_height"], 0);
+        assert_eq!(response["to_height"], 0);
+        assert_eq!(response["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            response["entries"][0]["blockhash"],
+            genesis.block_hash().to_string()
+        );
+        assert_eq!(response["entries"][0]["validation_status"], "HeaderValid");
+        assert_eq!(response["entries"][0]["chain"], "Confirmed");
+        assert_eq!(response["entries"][0]["has_block_data"], true);
     }
     /// The miner address must reach the wire in bech32m form for the pool's
     /// network, not as the witness program hex the store serializes. Nothing
@@ -205,8 +220,8 @@ mod tests {
             num: Some(1),
         });
 
-        let response = dag(State(state), query).await.unwrap().0;
-        let miner_address = response.entries[0].miner_address.as_deref();
+        let response = response_json(dag(State(state), query).await.unwrap()).await;
+        let miner_address = response["entries"][0]["miner_address"].as_str();
 
         assert_eq!(miner_address, Some(expected.as_str()));
         assert!(
