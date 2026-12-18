@@ -395,6 +395,26 @@ where
     })
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl Store {
+    /// Write a `ScriptHistory` row for `scripthash` whose key is one byte
+    /// longer than a height, and too short for a full key. It sorts after
+    /// every real row of `scripthash`, inside its scan range, so every later
+    /// history read of `scripthash` fails with `StoreError::Serialization`
+    /// while other scripthashes still read. For tests that need a store read
+    /// to fail.
+    pub fn put_invalid_script_history_row(
+        &self,
+        scripthash: &ScriptHash,
+    ) -> Result<(), StoreError> {
+        let history_cf = self.db.cf_handle(&ColumnFamily::ScriptHistory).unwrap();
+        let invalid_key = [scripthash.as_slice(), &[u8::MAX; HEIGHT_LENGTH + 1]].concat();
+        self.db
+            .put_cf(&history_cf, invalid_key, Txid::all_zeros().to_byte_array())
+            .map_err(StoreError::from)
+    }
+}
+
 #[cfg(test)]
 impl Store {
     /// The current compaction filter threshold.
