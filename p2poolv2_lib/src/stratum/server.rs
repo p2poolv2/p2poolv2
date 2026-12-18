@@ -630,7 +630,7 @@ async fn spawn_connection_handler<R, W>(
         .await
         .is_err()
         {
-            error!("Error handling connection {client_address}, closing.");
+            debug!("Error handling connection {client_address}, closing.");
         }
         close_writer(&mut writer, client_address).await;
     });
