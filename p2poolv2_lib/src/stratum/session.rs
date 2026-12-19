@@ -40,6 +40,9 @@ pub struct Session<D: DifficultyAdjusterTrait> {
     pub miner_address: Option<P2PoolAddress>,
     /// Worker name for the mining device
     pub workername: Option<String>,
+    /// True once this connection has been counted as open for its worker.
+    /// Cleanup counts a connection down only when this is set.
+    pub worker_counted: bool,
     /// Optional password of the miner, supplied by the miner, we just store it in session
     pub password: Option<String>,
     /// User ID from the store
@@ -85,6 +88,7 @@ impl<D: DifficultyAdjusterTrait> Session<D> {
             subscribed: false,
             username: None,
             workername: None,
+            worker_counted: false,
             btcaddress: None,
             parsed_address: None,
             miner_address: None,
