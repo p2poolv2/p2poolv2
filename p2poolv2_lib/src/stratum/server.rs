@@ -688,27 +688,77 @@ pub(crate) struct StratumContext {
     pub miner_address: Option<P2PoolAddress>,
 }
 
-/// Handles a single connection to the Stratum server.  This function
-/// reads lines from the connection, processes them, and sends
-/// responses back to the client.
-///
-/// Handling new notify on new templates. Watches for new prepared
-/// templates via the watch channel and builds per-miner notify
-/// messages.
+/// Handles a single connection to the Stratum server.  Serves the
+/// session until the connection ends, then marks the session's worker
+/// inactive.
 ///
 /// The worker is marked inactive however the connection ends, including
 /// when it ends with a read or message error, which is then returned.
 #[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
 async fn handle_connection<R, W, T: TimeProvider>(
     reader: R,
+    writer: W,
+    addr: SocketAddr,
+    message_rx: mpsc::Receiver<Arc<String>>,
+    shutdown_rx: oneshot::Receiver<()>,
+    version_mask: i32,
+    ctx: StratumContext,
+    time_provider: &T,
+    template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
+) -> Result<(), Box<dyn std::error::Error + Send>>
+where
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let session = &mut Session::<DifficultyAdjuster>::new(
+        ctx.start_difficulty,
+        ctx.minimum_difficulty,
+        ctx.maximum_difficulty,
+        version_mask,
+    );
+    let result = serve_session(
+        reader,
+        writer,
+        addr,
+        message_rx,
+        shutdown_rx,
+        &ctx,
+        time_provider,
+        template_rx,
+        session,
+    )
+    .await;
+    let _ = ctx
+        .metrics
+        .decrement_worker_count(
+            session.btcaddress.clone(),
+            session.workername.clone().unwrap_or_default(),
+        )
+        .await;
+    result
+}
+
+/// Serves one session until its connection ends. Reads lines from the
+/// connection, processes them, and sends responses back to the client.
+///
+/// Handling new notify on new templates. Watches for new prepared
+/// templates via the watch channel and builds per-miner notify
+/// messages.
+///
+/// Returns Ok when the connection ends cleanly (shutdown, client close,
+/// timeout, failed write) and the error when reading a line or
+/// processing a message fails.
+#[allow(clippy::too_many_arguments)] // each parameter is a distinct collaborator, a params struct would only move the list
+async fn serve_session<R, W, T: TimeProvider>(
+    reader: R,
     mut writer: W,
     addr: SocketAddr,
     mut message_rx: mpsc::Receiver<Arc<String>>,
     mut shutdown_rx: oneshot::Receiver<()>,
-    version_mask: i32,
-    ctx: StratumContext,
+    ctx: &StratumContext,
     time_provider: &T,
     mut template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
+    session: &mut Session<DifficultyAdjuster>,
 ) -> Result<(), Box<dyn std::error::Error + Send>>
 where
     R: AsyncBufReadExt + Unpin,
@@ -719,12 +769,6 @@ where
     const MAX_LINE_LENGTH: usize = 8 * 1024; // 8KB
 
     let mut framed = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
-    let session = &mut Session::<DifficultyAdjuster>::new(
-        ctx.start_difficulty,
-        ctx.minimum_difficulty,
-        ctx.maximum_difficulty,
-        version_mask,
-    );
 
     let mut monitor = tokio::time::interval(tokio::time::Duration::from_secs(
         session_timeout::MONITOR_INTERVAL,
@@ -735,8 +779,6 @@ where
     // In Hydrapool mode pass None as commitment address as we don't
     // need it.
     let is_hydrapool = ctx.mode == PoolMode::Hydrapool;
-
-    let mut result: Result<(), Box<dyn error::Error + Send>> = Ok(());
 
     // Process each line as it arrives
     loop {
@@ -764,7 +806,7 @@ where
                         debug!("Tx {addr} first notify after authorize {notify_json:?}");
                         if let Err(e) = write_line(&mut writer, &notify_json).await {
                             error!("Failed to write first notify to {addr}: {e}");
-                            break;
+                            return Ok(());
                         }
                     }
                     Err(e) => {
@@ -778,7 +820,7 @@ where
             // Check for shutdown signal
             _ = &mut shutdown_rx => {
                 info!("Shutdown signal received, closing connection from {}", addr);
-                break;
+                return Ok(());
             }
             // receive a message on the channel used by server to send_to_all
             Some(message) = message_rx.recv() => {
@@ -788,7 +830,7 @@ where
                     debug!("Tx {addr} {message:?}");
                     if let Err(e) = write_line(&mut writer, &message).await {
                         error!("Failed to write to {}: {}", addr, e);
-                        break;
+                        return Ok(());
                     }
                 }
             }
@@ -809,7 +851,7 @@ where
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = write_line(&mut writer, &notify_json).await {
                                 error!("Failed to write notify to {addr}: {e}");
-                                break;
+                                return Ok(());
                             }
                         }
                         Err(e) => {
@@ -835,8 +877,7 @@ where
                         .await
                         {
                             error!("Error processing message from {}: {}", addr, e);
-                            result = Err(e);
-                            break;
+                            return Err(e);
                         }
                     }
                     Some(Err(e)) => {
@@ -845,12 +886,11 @@ where
                             Level::WARN => warn!("Error reading line from {}: {}", addr, e),
                             _ => error!("Error reading line from {}: {}", addr, e),
                         }
-                        result = Err(Box::new(e));
-                        break;
+                        return Err(Box::new(e));
                     }
                     None => {
                         debug!("Connection closed by client: {}", addr);
-                        break; // End of stream
+                        return Ok(()); // End of stream
                     }
                 }
             }
@@ -859,24 +899,16 @@ where
                     Ok(()) => {}
                     Err(Error::TimeoutError) => {
                         debug!("{addr} inactive, disconnecting...");
-                        break;
+                        return Ok(());
                     }
                     Err(err) => {
                         error!("Timeout monitor failed for {addr}: {err}");
-                        break;
+                        return Ok(());
                     }
                 }
             }
         }
     }
-    let _ = ctx
-        .metrics
-        .decrement_worker_count(
-            session.btcaddress.clone(),
-            session.workername.clone().unwrap_or_default(),
-        )
-        .await;
-    result
 }
 
 /// Log level for an error reading a line from a miner.
