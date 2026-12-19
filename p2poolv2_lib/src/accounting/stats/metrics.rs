@@ -133,6 +133,9 @@ pub enum MetricsMessage {
 /// The actor that manages pool metrics state
 pub struct MetricsActor {
     metrics: PoolMetrics,
+    /// Open connections for each user and worker. Not saved. An entry is
+    /// removed when its last connection closes.
+    worker_connections: HashMap<(String, String), usize>,
     receiver: mpsc::Receiver<MetricsMessage>,
 }
 
@@ -141,6 +144,7 @@ impl MetricsActor {
     pub fn new(receiver: mpsc::Receiver<MetricsMessage>) -> Self {
         Self {
             metrics: PoolMetrics::default(),
+            worker_connections: HashMap::with_capacity(INITIAL_USER_MAP_CAPACITY),
             receiver,
         }
     }
@@ -151,7 +155,11 @@ impl MetricsActor {
         receiver: mpsc::Receiver<MetricsMessage>,
     ) -> Result<Self, std::io::Error> {
         let metrics = PoolMetrics::load_existing(log_dir)?;
-        Ok(Self { metrics, receiver })
+        Ok(Self {
+            metrics,
+            worker_connections: HashMap::with_capacity(INITIAL_USER_MAP_CAPACITY),
+            receiver,
+        })
     }
 
     /// Start the actor's message handling loop
@@ -269,7 +277,14 @@ impl MetricsActor {
 
     /// Increment worker counts - called after worker has authorised successfully.
     /// Uses entry().or_default() to preserve existing worker stats on reconnect.
+    ///
+    /// Counts this connection as open. The worker stays active until the last
+    /// open connection closes.
     fn worker_authorized(&mut self, btcaddress: String, workername: String) {
+        *self
+            .worker_connections
+            .entry((btcaddress.clone(), workername.clone()))
+            .or_insert(0) += 1;
         let worker = self
             .metrics
             .users
@@ -283,11 +298,21 @@ impl MetricsActor {
     }
 
     /// Decrement pool wide worker counts, if worker found as authorised. Unauthorised workers are not counted.
-    /// Also marks Worker inactive, if found.
+    /// Marks the worker inactive when its last open connection closes.
     fn mark_worker_inactive(&mut self, btcaddress: Option<String>, workername: String) {
-        if let Some(btcaddress) = btcaddress
-            && let Some(user) = self.metrics.users.get_mut(&btcaddress)
-            && let Some(worker) = user.workers.get_mut(&workername)
+        let Some(btcaddress) = btcaddress else {
+            return;
+        };
+        let key = (btcaddress, workername);
+        if let Some(connections) = self.worker_connections.get_mut(&key)
+            && *connections > 1
+        {
+            *connections -= 1;
+            return;
+        }
+        self.worker_connections.remove(&key);
+        if let Some(user) = self.metrics.users.get_mut(&key.0)
+            && let Some(worker) = user.workers.get_mut(&key.1)
         {
             worker.active = false;
         }
@@ -967,5 +992,89 @@ mod tests {
         assert_eq!(user.shares_valid_total, 3000);
         assert_eq!(worker.best_share, 4100);
         assert_eq!(worker.best_share_ever, 5500);
+    }
+
+    #[tokio::test]
+    async fn test_one_cleanup_leaves_a_second_connection_active() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let handle = start_metrics(log_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+        handle
+            .decrement_worker_count(Some("miner1".to_string()), "rig1".to_string())
+            .await
+            .unwrap();
+
+        let metrics = handle.get_metrics().await;
+        let worker = metrics
+            .users
+            .get("miner1")
+            .unwrap()
+            .workers
+            .get("rig1")
+            .unwrap();
+        assert!(worker.active);
+    }
+
+    #[tokio::test]
+    async fn test_both_connections_closed_after_a_share_marks_worker_inactive() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let handle = start_metrics(log_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+        handle
+            .decrement_worker_count(Some("miner1".to_string()), "rig1".to_string())
+            .await
+            .unwrap();
+
+        handle
+            .record_share_accepted(
+                SimplePplnsShare {
+                    user_id: 1,
+                    difficulty: 1000,
+                    btcaddress: Some("miner1".to_string()),
+                    workername: Some("rig1".to_string()),
+                    n_time: 2000,
+                    job_id: "job".to_string(),
+                    extranonce2: "extra".to_string(),
+                    nonce: "nonce".to_string(),
+                },
+                4100,
+            )
+            .await
+            .unwrap();
+
+        handle
+            .decrement_worker_count(Some("miner1".to_string()), "rig1".to_string())
+            .await
+            .unwrap();
+
+        let metrics = handle.get_metrics().await;
+        let worker = metrics
+            .users
+            .get("miner1")
+            .unwrap()
+            .workers
+            .get("rig1")
+            .unwrap();
+        assert!(!worker.active);
     }
 }
