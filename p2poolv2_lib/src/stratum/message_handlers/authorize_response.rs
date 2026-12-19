@@ -186,7 +186,9 @@ pub(crate) async fn handle_authorize<'a, D: DifficultyAdjusterTrait>(
         )
         .await
     {
-        Ok(_) => {}
+        Ok(()) => {
+            session.worker_counted = true;
+        }
         Err(error) => {
             tracing::error!("Failed to send increment worker count message: {}", error);
         }
