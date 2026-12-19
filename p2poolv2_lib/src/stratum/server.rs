@@ -42,8 +42,8 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_stream::StreamExt;
-use tokio_util::codec::{FramedRead, LinesCodec};
-use tracing::{debug, error, info};
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use tracing::{Level, debug, error, info, warn};
 
 // A struct to represent a Stratum server configuration
 // This struct contains the port and address of the Stratum server
@@ -630,7 +630,7 @@ async fn spawn_connection_handler<R, W>(
         .await
         .is_err()
         {
-            error!("Error handling connection {client_address}, closing.");
+            debug!("Error handling connection {client_address}, closing.");
         }
         close_writer(&mut writer, client_address).await;
     });
@@ -688,24 +688,77 @@ pub(crate) struct StratumContext {
     pub miner_address: Option<P2PoolAddress>,
 }
 
-/// Handles a single connection to the Stratum server.  This function
-/// reads lines from the connection, processes them, and sends
-/// responses back to the client.
+/// Handles a single connection to the Stratum server.  Serves the
+/// session until the connection ends, then marks the session's worker
+/// inactive.
+///
+/// The worker is marked inactive however the connection ends, including
+/// when it ends with a read or message error, which is then returned.
+#[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
+async fn handle_connection<R, W, T: TimeProvider>(
+    reader: R,
+    writer: W,
+    addr: SocketAddr,
+    message_rx: mpsc::Receiver<Arc<String>>,
+    shutdown_rx: oneshot::Receiver<()>,
+    version_mask: i32,
+    ctx: StratumContext,
+    time_provider: &T,
+    template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
+) -> Result<(), Box<dyn std::error::Error + Send>>
+where
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let session = &mut Session::<DifficultyAdjuster>::new(
+        ctx.start_difficulty,
+        ctx.minimum_difficulty,
+        ctx.maximum_difficulty,
+        version_mask,
+    );
+    let result = serve_session(
+        reader,
+        writer,
+        addr,
+        message_rx,
+        shutdown_rx,
+        &ctx,
+        time_provider,
+        template_rx,
+        session,
+    )
+    .await;
+    let _ = ctx
+        .metrics
+        .decrement_worker_count(
+            session.btcaddress.clone(),
+            session.workername.clone().unwrap_or_default(),
+        )
+        .await;
+    result
+}
+
+/// Serves one session until its connection ends. Reads lines from the
+/// connection, processes them, and sends responses back to the client.
 ///
 /// Handling new notify on new templates. Watches for new prepared
 /// templates via the watch channel and builds per-miner notify
 /// messages.
-#[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
-async fn handle_connection<R, W, T: TimeProvider>(
+///
+/// Returns Ok when the connection ends cleanly (shutdown, client close,
+/// timeout, failed write) and the error when reading a line or
+/// processing a message fails.
+#[allow(clippy::too_many_arguments)] // each parameter is a distinct collaborator, a params struct would only move the list
+async fn serve_session<R, W, T: TimeProvider>(
     reader: R,
     mut writer: W,
     addr: SocketAddr,
     mut message_rx: mpsc::Receiver<Arc<String>>,
     mut shutdown_rx: oneshot::Receiver<()>,
-    version_mask: i32,
-    ctx: StratumContext,
+    ctx: &StratumContext,
     time_provider: &T,
     mut template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
+    session: &mut Session<DifficultyAdjuster>,
 ) -> Result<(), Box<dyn std::error::Error + Send>>
 where
     R: AsyncBufReadExt + Unpin,
@@ -716,12 +769,6 @@ where
     const MAX_LINE_LENGTH: usize = 8 * 1024; // 8KB
 
     let mut framed = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
-    let session = &mut Session::<DifficultyAdjuster>::new(
-        ctx.start_difficulty,
-        ctx.minimum_difficulty,
-        ctx.maximum_difficulty,
-        version_mask,
-    );
 
     let mut monitor = tokio::time::interval(tokio::time::Duration::from_secs(
         session_timeout::MONITOR_INTERVAL,
@@ -759,7 +806,7 @@ where
                         debug!("Tx {addr} first notify after authorize {notify_json:?}");
                         if let Err(e) = write_line(&mut writer, &notify_json).await {
                             error!("Failed to write first notify to {addr}: {e}");
-                            break;
+                            return Ok(());
                         }
                     }
                     Err(e) => {
@@ -773,7 +820,7 @@ where
             // Check for shutdown signal
             _ = &mut shutdown_rx => {
                 info!("Shutdown signal received, closing connection from {}", addr);
-                break;
+                return Ok(());
             }
             // receive a message on the channel used by server to send_to_all
             Some(message) = message_rx.recv() => {
@@ -783,7 +830,7 @@ where
                     debug!("Tx {addr} {message:?}");
                     if let Err(e) = write_line(&mut writer, &message).await {
                         error!("Failed to write to {}: {}", addr, e);
-                        break;
+                        return Ok(());
                     }
                 }
             }
@@ -804,7 +851,7 @@ where
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = write_line(&mut writer, &notify_json).await {
                                 error!("Failed to write notify to {addr}: {e}");
-                                break;
+                                return Ok(());
                             }
                         }
                         Err(e) => {
@@ -834,12 +881,16 @@ where
                         }
                     }
                     Some(Err(e)) => {
-                        error!("Error reading line from {}: {}", addr, e);
+                        match read_error_level(&e) {
+                            Level::DEBUG => debug!("Error reading line from {}: {}", addr, e),
+                            Level::WARN => warn!("Error reading line from {}: {}", addr, e),
+                            _ => error!("Error reading line from {}: {}", addr, e),
+                        }
                         return Err(Box::new(e));
                     }
                     None => {
                         debug!("Connection closed by client: {}", addr);
-                        break; // End of stream
+                        return Ok(()); // End of stream
                     }
                 }
             }
@@ -848,24 +899,36 @@ where
                     Ok(()) => {}
                     Err(Error::TimeoutError) => {
                         debug!("{addr} inactive, disconnecting...");
-                        break;
+                        return Ok(());
                     }
                     Err(err) => {
                         error!("Timeout monitor failed for {addr}: {err}");
-                        break;
+                        return Ok(());
                     }
                 }
             }
         }
     }
-    let _ = ctx
-        .metrics
-        .decrement_worker_count(
-            session.btcaddress.clone(),
-            session.workername.clone().unwrap_or_default(),
-        )
-        .await;
-    Ok(())
+}
+
+/// Log level for an error reading a line from a miner.
+///
+/// A miner that drops its connection is normal, so the disconnect kinds
+/// are debug. A line over the length limit or a line that is not UTF-8 is
+/// bad input from the miner, so it is a warning. Any other read error is
+/// an error.
+fn read_error_level(error: &LinesCodecError) -> Level {
+    match error {
+        LinesCodecError::MaxLineLengthExceeded => Level::WARN,
+        LinesCodecError::Io(io_error) => match io_error.kind() {
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => Level::DEBUG,
+            io::ErrorKind::InvalidData => Level::WARN,
+            _ => Level::ERROR,
+        },
+    }
 }
 
 /// Write one newline terminated stratum message and flush it.
@@ -1448,6 +1511,133 @@ mod stratum_server_tests {
             writer.is_empty(),
             "No response should be written for too-long lines"
         );
+    }
+
+    #[tokio::test]
+    async fn test_handle_connection_reset_after_authorize_marks_worker_inactive() {
+        let btcaddress = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string();
+        let subscribe_message =
+            SimpleRequest::new_subscribe(1, "agent".to_string(), "1.0".to_string(), None);
+        let subscribe_str = serde_json::to_string(&subscribe_message).unwrap();
+        let authorize_message =
+            SimpleRequest::new_authorize(2, btcaddress.clone(), Some("test_password".to_string()));
+        let authorize_str = serde_json::to_string(&authorize_message).unwrap();
+
+        // The miner subscribes and authorizes, then resets the connection.
+        let mut mock_reader = tokio_test::io::Builder::new()
+            .read(format!("{subscribe_str}\n").as_bytes())
+            .read(format!("{authorize_str}\n").as_bytes())
+            .read_error(io::Error::from(io::ErrorKind::ConnectionReset))
+            .build();
+        let buf_reader = tokio::io::BufReader::new(&mut mock_reader);
+
+        let mut writer = Vec::new();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8090);
+        let (_message_tx, message_rx) = mpsc::channel(10);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let tracker_handle = start_tracker_actor();
+        let (_mock_rpc_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        let (emissions_tx, _emissions_rx) = mpsc::channel(10);
+        let (pplns_shares_tx, _pplns_shares_rx) = mpsc::channel(10);
+        let stats_dir = tempfile::tempdir().unwrap();
+        let metrics_handle = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+
+        let ctx = StratumContext {
+            tracker_handle: tracker_handle.clone(),
+            bitcoindrpc_client: BitcoindRpcClient::new(
+                &bitcoinrpc_config.url,
+                &bitcoinrpc_config.username,
+                &bitcoinrpc_config.password,
+            )
+            .unwrap(),
+            start_difficulty: 10000,
+            minimum_difficulty: 1,
+            maximum_difficulty: Some(2),
+            ignore_difficulty: false,
+            validate_addresses: true,
+            emissions_tx,
+            pplns_shares_tx,
+            network: bitcoin::network::Network::Testnet4,
+            metrics: metrics_handle.clone(),
+            chain_store_handle,
+            mode: PoolMode::P2poolv2,
+            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
+        };
+
+        let (_template_tx, template_rx) = watch::channel(None);
+        let result = handle_connection(
+            buf_reader,
+            &mut writer,
+            addr,
+            message_rx,
+            shutdown_rx,
+            DEFAULT_VERSION_MASK,
+            ctx,
+            &SystemTimeProvider {},
+            template_rx,
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "a reset should end the connection with an error"
+        );
+
+        let pool_metrics = metrics_handle.get_metrics().await;
+        let worker = &pool_metrics.users[&btcaddress].workers[""];
+        assert!(
+            !worker.active,
+            "a reset after authorize should mark the worker inactive"
+        );
+    }
+
+    #[test]
+    fn test_read_error_level_connection_reset_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_connection_aborted_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::ConnectionAborted));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_broken_pipe_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_unexpected_eof_is_debug() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
+        assert_eq!(read_error_level(&error), Level::DEBUG);
+    }
+
+    #[test]
+    fn test_read_error_level_line_too_long_is_warn() {
+        let error = LinesCodecError::MaxLineLengthExceeded;
+        assert_eq!(read_error_level(&error), Level::WARN);
+    }
+
+    #[test]
+    fn test_read_error_level_invalid_utf8_is_warn() {
+        let error = LinesCodecError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unable to decode input as UTF8",
+        ));
+        assert_eq!(read_error_level(&error), Level::WARN);
+    }
+
+    #[test]
+    fn test_read_error_level_other_io_error_is_error() {
+        let error = LinesCodecError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(read_error_level(&error), Level::ERROR);
     }
 
     #[tokio::test]
