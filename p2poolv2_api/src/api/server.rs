@@ -271,13 +271,19 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
     //* Both store-backed series come from one gated read on a blocking
     //* thread. When the API is at its read limit the scrape still answers,
-    //* without these series, like the P2P health timeout below.
+    //* without these series, like the P2P health timeout below. The found
+    //* blocks list grows without bound, so its exposition is also built on
+    //* the blocking thread while the read slot is held.
     let chain_store_handle = state.chain_store_handle.clone();
+    let chain = state.app_config.chain;
     let store_series = run_store_read(&state.store_reads, move || {
         let total_work = chain_store_handle
             .is_current()
             .then(|| chain_store_handle.get_total_work());
-        Ok((total_work, chain_store_handle.get_found_blocks()))
+        let found_blocks = chain_store_handle
+            .get_found_blocks()
+            .map(|found_blocks| found_blocks_exposition(&found_blocks, chain));
+        Ok((total_work, found_blocks))
     })
     .await;
 
@@ -313,10 +319,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
             // from the share chain and timestamped with bitcoin header times, so it is
             // correct during sync and the same on every node.
             match found_blocks {
-                Ok(found_blocks) => exposition.push_str(&found_blocks_exposition(
-                    &found_blocks,
-                    state.app_config.chain,
-                )),
+                Ok(found_blocks_series) => exposition.push_str(&found_blocks_series),
                 Err(error) => warn!("Failed to read found blocks for /metrics: {error}"),
             }
         }
