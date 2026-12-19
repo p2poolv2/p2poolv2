@@ -180,6 +180,22 @@ thread. These do NOT need `spawn_blocking` because:
 Write operations correctly use async channels to the StoreWriter thread
 because they involve compaction-visible mutations and batch commits.
 
+This rule covers the P2P request path. The REST API follows the
+Electrum pattern instead: API traffic must never leave shares waiting
+to be processed, and its handlers include range scans of up to 1000
+rows. Every API store read, and the JSON serialisation of its
+response, goes through `run_store_read` (`p2poolv2_api/src/api/store_read.rs`):
+
+- The read runs on a `spawn_blocking` thread, so it never holds a
+  tokio worker.
+- At most `MAX_CONCURRENT_STORE_READS` (4) run at once. This bounds the
+  CPU, block cache and disk the API takes from the StoreWriter. The
+  slot moves into the blocking task, so it is held until the read
+  returns even if the client has gone.
+- A request that waits more than `STORE_READ_WAIT` (2s) for a slot gets
+  503 with `Retry-After`. `/metrics` leaves out its store-backed
+  series instead, and `/health` does not read the store at all.
+
 ## Memory Budget: Two Weeks at One Share per 10 Seconds
 
 The chain retains two weeks of shares: 1,209,600 seconds / 10 = ~121,000 shares.

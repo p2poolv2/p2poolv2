@@ -4,67 +4,76 @@
 
 use crate::api::error::ApiError;
 use crate::api::server::AppState;
-use axum::{Json, extract::State};
+use crate::api::store_read::run_store_read_json;
+use axum::{extract::State, response::Response};
 use p2poolv2_lib::monitoring_events::ChainInfo;
 use std::sync::Arc;
 
 /// Returns chain state information including tip height, total work, and candidate info.
-pub(crate) async fn chain_info(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<ChainInfo>, ApiError> {
-    let chain_store_handle = &state.chain_store_handle;
+///
+/// Reads the store on a blocking thread and answers 503 when the API
+/// is at its store read limit.
+pub(crate) async fn chain_info(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let chain_store_handle = state.chain_store_handle.clone();
+    run_store_read_json(&state.store_reads, move || {
+        let genesis_blockhash = chain_store_handle
+            .get_genesis_blockhash()
+            .map(|hash| hash.to_string());
 
-    let genesis_blockhash = chain_store_handle
-        .get_genesis_blockhash()
-        .map(|hash| hash.to_string());
+        let chain_tip_height = chain_store_handle
+            .get_tip_height()
+            .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?;
 
-    let chain_tip_height = chain_store_handle
-        .get_tip_height()
-        .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?;
+        let chain_tip_blockhash = chain_store_handle
+            .get_chain_tip()
+            .map(|hash| Some(hash.to_string()))
+            .map_err(|error| ApiError::ServerError(format!("Failed to get chain tip: {error}")))?;
 
-    let chain_tip_blockhash = chain_store_handle
-        .get_chain_tip()
-        .map(|hash| Some(hash.to_string()))
-        .map_err(|error| ApiError::ServerError(format!("Failed to get chain tip: {error}")))?;
+        let total_work = format!(
+            "{:#x}",
+            chain_store_handle
+                .get_total_work()
+                .map_err(|error| ApiError::ServerError(format!(
+                    "Failed to get total work: {error}"
+                )))?
+        );
 
-    let total_work = format!(
-        "{:#x}",
-        chain_store_handle
-            .get_total_work()
-            .map_err(|error| ApiError::ServerError(format!("Failed to get total work: {error}")))?
-    );
+        let top_candidate_height =
+            chain_store_handle
+                .get_candidate_tip_height()
+                .map_err(|error| {
+                    ApiError::ServerError(format!("Failed to get candidate tip height: {error}"))
+                })?;
 
-    let top_candidate_height = chain_store_handle
-        .get_candidate_tip_height()
-        .map_err(|error| {
-            ApiError::ServerError(format!("Failed to get candidate tip height: {error}"))
-        })?;
+        let top_candidate_blockhash = top_candidate_height.and_then(|height| {
+            chain_store_handle
+                .store_handle()
+                .store()
+                .get_candidate_at_height(height)
+                .ok()
+                .map(|hash| hash.to_string())
+        });
 
-    let top_candidate_blockhash = top_candidate_height.and_then(|height| {
-        chain_store_handle
-            .store_handle()
-            .store()
-            .get_candidate_at_height(height)
-            .ok()
-            .map(|hash| hash.to_string())
-    });
+        let response = ChainInfo {
+            genesis_blockhash,
+            chain_tip_height,
+            total_work,
+            chain_tip_blockhash,
+            top_candidate_height,
+            top_candidate_blockhash,
+        };
 
-    let response = ChainInfo {
-        genesis_blockhash,
-        chain_tip_height,
-        total_work,
-        chain_tip_blockhash,
-        top_candidate_height,
-        top_candidate_blockhash,
-    };
-
-    Ok(Json(response))
+        Ok(response)
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::server::{AppConfig, AppState};
+    use crate::api::store_read::{MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT, StoreReadLimit};
+    use crate::api::test_utils::response_json;
     use axum::extract::State;
     use p2poolv2_lib::accounting::stats::metrics;
     use p2poolv2_lib::config::Chain;
@@ -94,6 +103,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir)
     }
@@ -123,11 +133,11 @@ mod tests {
         let result = chain_info(State(state)).await;
         assert!(result.is_ok());
 
-        let response = result.unwrap().0;
-        assert!(response.genesis_blockhash.is_some());
-        assert_eq!(response.chain_tip_height, Some(0));
-        assert!(response.chain_tip_blockhash.is_some());
-        assert!(!response.total_work.is_empty());
+        let response = response_json(result.unwrap()).await;
+        assert!(response["genesis_blockhash"].is_string());
+        assert_eq!(response["chain_tip_height"], 0);
+        assert!(response["chain_tip_blockhash"].is_string());
+        assert!(!response["total_work"].as_str().unwrap().is_empty());
     }
 
     #[tokio::test]

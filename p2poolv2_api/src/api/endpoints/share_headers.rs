@@ -5,9 +5,10 @@
 use crate::api::endpoints::MAX_NUM_SHARES_IN_RESPONSE;
 use crate::api::error::ApiError;
 use crate::api::server::AppState;
+use crate::api::store_read::run_store_read_json;
 use axum::{
-    Json,
     extract::{Query, State},
+    response::Response,
 };
 use bitcoin::TxMerkleNode;
 use p2poolv2_lib::address_display::render_header_addresses;
@@ -15,7 +16,6 @@ use p2poolv2_lib::shares::share_block::ShareHeader;
 use p2poolv2_lib::shares::share_block::share_transaction::ShareTransaction;
 use p2poolv2_lib::store::writer::StoreError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::sync::Arc;
 
 /// Query parameters for the /share_headers endpoint.
@@ -56,11 +56,13 @@ pub struct ShareHeadersResponse {
 ///
 /// The /shares response in contrast, includes height and blockhash,
 /// to be used by block explorers.
+///
+/// Reads the store on a blocking thread and answers 503 when the API
+/// is at its store read limit.
 pub(crate) async fn share_headers(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ShareHeadersQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let chain_store_handle = &state.chain_store_handle;
+) -> Result<Response, ApiError> {
     let num = query.num.unwrap_or(10);
 
     if !(1..=MAX_NUM_SHARES_IN_RESPONSE).contains(&num) {
@@ -69,102 +71,113 @@ pub(crate) async fn share_headers(
         )));
     }
 
-    let tip_height = chain_store_handle
-        .get_tip_height()
-        .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?
-        .ok_or_else(|| ApiError::NotFound("No confirmed chain tip found".to_string()))?;
+    let chain_store_handle = state.chain_store_handle.clone();
+    let network = state.app_config.network();
+    let requested_to = query.to;
+    let share_block_transactions = query.share_block_transactions;
+    let template_merkle_branches = query.template_merkle_branches;
+    run_store_read_json(&state.store_reads, move || {
+        let tip_height = chain_store_handle
+            .get_tip_height()
+            .map_err(|error| ApiError::ServerError(format!("Failed to get tip height: {error}")))?
+            .ok_or_else(|| ApiError::NotFound("No confirmed chain tip found".to_string()))?;
 
-    let to_height = match query.to {
-        Some(height) => {
-            if height > tip_height {
-                tip_height
-            } else {
-                height
+        let to_height = match requested_to {
+            Some(height) => {
+                if height > tip_height {
+                    tip_height
+                } else {
+                    height
+                }
             }
-        }
-        None => tip_height,
-    };
+            None => tip_height,
+        };
 
-    let from_height = to_height.saturating_sub(num.saturating_sub(1));
+        let from_height = to_height.saturating_sub(num.saturating_sub(1));
 
-    let include_share_txs = query.share_block_transactions.unwrap_or(false);
-    let include_merkle_branches = query.template_merkle_branches.unwrap_or(false);
-    let need_full_blocks = include_share_txs || include_merkle_branches;
+        let include_share_txs = share_block_transactions.unwrap_or(false);
+        let include_merkle_branches = template_merkle_branches.unwrap_or(false);
+        let need_full_blocks = include_share_txs || include_merkle_branches;
 
-    let store = chain_store_handle.store_handle().store();
+        let store = chain_store_handle.store_handle().store();
 
-    let headers: Vec<ShareHeaderEntry> = if need_full_blocks {
-        let share_blocks = store
-            .query_share_blocks(from_height, to_height)
-            .map_err(|error| match &error {
-                StoreError::NotFound(_) => {
-                    ApiError::NotFound(format!("Share blocks not found: {error}"))
-                }
-                _ => ApiError::ServerError(format!("Failed to query share blocks: {error}")),
-            })?;
+        let headers: Vec<ShareHeaderEntry> = if need_full_blocks {
+            let share_blocks =
+                store
+                    .query_share_blocks(from_height, to_height)
+                    .map_err(|error| match &error {
+                        StoreError::NotFound(_) => {
+                            ApiError::NotFound(format!("Share blocks not found: {error}"))
+                        }
+                        _ => {
+                            ApiError::ServerError(format!("Failed to query share blocks: {error}"))
+                        }
+                    })?;
 
-        share_blocks
-            .into_iter()
-            .map(|share_block| ShareHeaderEntry {
-                header: share_block.header,
-                transactions: if include_share_txs {
-                    Some(share_block.transactions)
-                } else {
-                    None
+            share_blocks
+                .into_iter()
+                .map(|share_block| ShareHeaderEntry {
+                    header: share_block.header,
+                    transactions: if include_share_txs {
+                        Some(share_block.transactions)
+                    } else {
+                        None
+                    },
+                    template_merkle_branches: if include_merkle_branches {
+                        Some(share_block.template_merkle_branches)
+                    } else {
+                        None
+                    },
+                })
+                .collect()
+        } else {
+            let raw_headers = store.query_share_headers(from_height, to_height).map_err(
+                |error| match &error {
+                    StoreError::NotFound(_) => {
+                        ApiError::NotFound(format!("Share headers not found: {error}"))
+                    }
+                    _ => ApiError::ServerError(format!("Failed to query share headers: {error}")),
                 },
-                template_merkle_branches: if include_merkle_branches {
-                    Some(share_block.template_merkle_branches)
-                } else {
-                    None
-                },
-            })
-            .collect()
-    } else {
-        let raw_headers = store
-            .query_share_headers(from_height, to_height)
-            .map_err(|error| match &error {
-                StoreError::NotFound(_) => {
-                    ApiError::NotFound(format!("Share headers not found: {error}"))
-                }
-                _ => ApiError::ServerError(format!("Failed to query share headers: {error}")),
-            })?;
+            )?;
 
-        raw_headers
-            .into_iter()
-            .map(|header| ShareHeaderEntry {
-                header,
-                transactions: None,
-                template_merkle_branches: None,
-            })
-            .collect()
-    };
+            raw_headers
+                .into_iter()
+                .map(|header| ShareHeaderEntry {
+                    header,
+                    transactions: None,
+                    template_merkle_branches: None,
+                })
+                .collect()
+        };
 
-    let response = ShareHeadersResponse {
-        from_height,
-        to_height,
-        headers,
-    };
+        let response = ShareHeadersResponse {
+            from_height,
+            to_height,
+            headers,
+        };
 
-    // ShareHeaderEntry flattens the header, so miner_address sits at the top
-    // level of each entry rather than under a "header" key. Rendering it
-    // needs both the serialized value and the typed source, so the response
-    // is serialized here rather than by axum.
-    let mut value = serde_json::to_value(&response)
-        .map_err(|error| ApiError::ServerError(format!("Failed to serialize response: {error}")))?;
-    render_header_addresses(
-        &mut value["headers"],
-        &response.headers,
-        state.app_config.network(),
-        |entry| &entry.header,
-    );
+        // ShareHeaderEntry flattens the header, so miner_address sits at the top
+        // level of each entry rather than under a "header" key. Rendering it
+        // needs both the serialized value and the typed source, so the response
+        // is serialized here rather than by axum.
+        let mut value = serde_json::to_value(&response).map_err(|error| {
+            ApiError::ServerError(format!("Failed to serialize response: {error}"))
+        })?;
+        render_header_addresses(&mut value["headers"], &response.headers, network, |entry| {
+            &entry.header
+        });
 
-    Ok(Json(value))
+        Ok(value)
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::server::{AppConfig, AppState};
+    use crate::api::store_read::{MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT, StoreReadLimit};
+    use crate::api::test_utils::response_json;
     use axum::extract::{Query, State};
     use bitcoin::Network;
     use p2poolv2_lib::accounting::stats::metrics;
@@ -196,6 +209,7 @@ mod tests {
             monitoring_event_sender: create_monitoring_event_channel(),
             auth_user: None,
             auth_token: None,
+            store_reads: StoreReadLimit::new(MAX_CONCURRENT_STORE_READS, STORE_READ_WAIT),
         });
         (state, temp_dir)
     }
@@ -254,7 +268,7 @@ mod tests {
         let result = share_headers(State(state), query).await;
         assert!(result.is_ok());
 
-        let response = result.unwrap().0;
+        let response = response_json(result.unwrap()).await;
         assert_eq!(response["from_height"], 0);
         assert_eq!(response["to_height"], 0);
         assert_eq!(response["headers"].as_array().unwrap().len(), 1);
@@ -293,7 +307,7 @@ mod tests {
         let result = share_headers(State(state), query).await;
         assert!(result.is_ok());
 
-        let response = result.unwrap().0;
+        let response = response_json(result.unwrap()).await;
         assert_eq!(response["from_height"], 0);
         assert_eq!(response["to_height"], 0);
         assert_eq!(response["headers"].as_array().unwrap().len(), 1);
