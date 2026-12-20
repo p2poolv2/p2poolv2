@@ -249,6 +249,9 @@ async fn health_check() -> String {
 /// node has stopped; the scrape then omits the P2P series rather than hang.
 const P2P_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Maximum number of individual bitcoin blocks in a Prometheus scrape.
+const MAX_FOUND_BLOCK_METRICS: usize = 100;
+
 async fn metrics(State(state): State<Arc<AppState>>) -> String {
     //  Get base metrics
     let pool_metrics = state.metrics_handle.get_metrics().await;
@@ -271,9 +274,9 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
     //* Both store-backed series come from one gated read on a blocking
     //* thread. When the API is at its read limit the scrape still answers,
-    //* without these series, like the P2P health timeout below. The found
-    //* blocks list grows without bound, so its exposition is also built on
-    //* the blocking thread while the read slot is held.
+    //* without these series, like the P2P health timeout below.
+    //* Count every key for the lifetime counter, but decode only the
+    //* most recent blocks for the individual gauges.
     let chain_store_handle = state.chain_store_handle.clone();
     let chain = state.app_config.chain;
     let store_series = run_store_read(&state.store_reads, move || {
@@ -281,8 +284,8 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
             .is_current()
             .then(|| chain_store_handle.get_total_work());
         let found_blocks = chain_store_handle
-            .get_found_blocks()
-            .map(|blocks| found_blocks_exposition(&blocks, blocks.len(), chain));
+            .get_latest_found_blocks(MAX_FOUND_BLOCK_METRICS, usize::MAX)
+            .map(|blocks| found_blocks_exposition(&blocks.found_blocks, blocks.counted, chain));
         Ok((total_work, found_blocks))
     })
     .await;
@@ -335,7 +338,8 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
     exposition
 }
 
-/// Exposition for the bitcoin blocks found by the pool.
+/// Exposition for the bitcoin blocks found by the pool. The store
+/// returns the newest blocks first. Emit them in ascending height order.
 ///
 /// Emits a counter of all found blocks and one gauge per supplied block, set to
 /// its bitcoin header time and labeled with blockhash, height, miner and the
@@ -356,7 +360,7 @@ fn found_blocks_exposition(found_blocks: &[FoundBlock], total: usize, chain: Cha
     );
     output.push_str("# TYPE bitcoin_block_found_time_seconds gauge\n");
     let network_name = chain.as_str();
-    for found_block in found_blocks {
+    for found_block in found_blocks.iter().rev() {
         output.push_str(&format!(
             "bitcoin_block_found_time_seconds{{blockhash=\"{}\",height=\"{}\",miner=\"{}\",network=\"{}\"}} {}\n",
             found_block.bitcoin_blockhash,
@@ -680,6 +684,30 @@ mod tests {
         let first = exposition.find("height=\"1\"").unwrap();
         let last = exposition.find("height=\"100\"").unwrap();
         assert!(first < last);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_limits_found_blocks_to_latest_100() {
+        let (state, _temp_dir) = build_test_state(NodeHandle::new_for_test()).await;
+        let header = genesis_block(Network::Regtest).header;
+        build_confirmed_test_chain_with(&state.chain_store_handle, 101, |share, height| {
+            share.header.bitcoin_header = header;
+            share.header.bitcoin_height = height as u64;
+        })
+        .await;
+
+        let exposition = metrics(State(state)).await;
+
+        assert!(exposition.contains("bitcoin_blocks_found_total 101\n"));
+        assert_eq!(
+            exposition
+                .matches("bitcoin_block_found_time_seconds{")
+                .count(),
+            100
+        );
+        assert!(!exposition.contains("height=\"1\""));
+        assert!(exposition.contains("height=\"2\""));
+        assert!(exposition.contains("height=\"101\""));
     }
 
     #[tokio::test]
