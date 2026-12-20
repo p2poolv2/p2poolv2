@@ -282,7 +282,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
             .then(|| chain_store_handle.get_total_work());
         let found_blocks = chain_store_handle
             .get_found_blocks()
-            .map(|found_blocks| found_blocks_exposition(&found_blocks, chain));
+            .map(|blocks| found_blocks_exposition(&blocks, blocks.len(), chain));
         Ok((total_work, found_blocks))
     })
     .await;
@@ -337,23 +337,20 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
 /// Exposition for the bitcoin blocks found by the pool.
 ///
-/// Emits a counter of all found blocks and one gauge line per block, set to
+/// Emits a counter of all found blocks and one gauge per supplied block, set to
 /// its bitcoin header time and labeled with blockhash, height, miner and the
 /// bitcoin chain so Grafana can list the blocks and link each to the block
 /// explorer for that chain. The network label uses bitcoin core's chain names
 /// (main, testnet4, testnet5, signet, regtest), so testnet5 blocks are not
 /// labeled testnet4. Entries are never deleted from the store, so the counter
 /// is monotonic.
-fn found_blocks_exposition(found_blocks: &[FoundBlock], chain: Chain) -> String {
+fn found_blocks_exposition(found_blocks: &[FoundBlock], total: usize, chain: Chain) -> String {
     let mut output = String::with_capacity(256 + found_blocks.len() * 256);
     output.push_str(
         "# HELP bitcoin_blocks_found_total Total number of bitcoin blocks found by the pool\n",
     );
     output.push_str("# TYPE bitcoin_blocks_found_total counter\n");
-    output.push_str(&format!(
-        "bitcoin_blocks_found_total {}\n",
-        found_blocks.len()
-    ));
+    output.push_str(&format!("bitcoin_blocks_found_total {total}\n"));
     output.push_str(
         "# HELP bitcoin_block_found_time_seconds Bitcoin header time of a block found by the pool, labeled with blockhash, height, miner and network\n",
     );
@@ -603,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn test_found_blocks_exposition_lists_each_block() {
+    fn test_found_blocks_exposition_keeps_total_independent_of_rows() {
         let found_blocks = vec![FoundBlock {
             bitcoin_height: 840000,
             bitcoin_blockhash: bitcoin::BlockHash::from_str(
@@ -618,13 +615,11 @@ mod tests {
             miner_bitcoin_address: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
         }];
 
-        let exposition = found_blocks_exposition(&found_blocks, Chain::Main);
+        let exposition = found_blocks_exposition(&found_blocks, 101, Chain::Main);
 
-        assert!(
-            exposition.contains(
-                "# TYPE bitcoin_blocks_found_total counter\nbitcoin_blocks_found_total 1\n"
-            )
-        );
+        assert!(exposition.contains(
+            "# TYPE bitcoin_blocks_found_total counter\nbitcoin_blocks_found_total 101\n"
+        ));
         assert!(exposition.contains("# TYPE bitcoin_block_found_time_seconds gauge\n"));
         assert!(exposition.contains(
             "bitcoin_block_found_time_seconds{blockhash=\"0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5\",height=\"840000\",miner=\"bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh\",network=\"main\"} 1713571767\n"
@@ -649,7 +644,7 @@ mod tests {
             miner_bitcoin_address: "tb1qpzjmukvv5vulz640jlust6j345ghw2p8hwl6e4".to_string(),
         }];
 
-        let exposition = found_blocks_exposition(&found_blocks, Chain::Testnet5);
+        let exposition = found_blocks_exposition(&found_blocks, 1, Chain::Testnet5);
 
         assert!(exposition.contains("network=\"testnet5\"} 1794379121\n"));
         assert!(!exposition.contains("network=\"testnet4\""));
@@ -657,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_found_blocks_exposition_with_no_blocks() {
-        let exposition = found_blocks_exposition(&[], Chain::Testnet4);
+        let exposition = found_blocks_exposition(&[], 0, Chain::Testnet4);
 
         assert!(exposition.contains("bitcoin_blocks_found_total 0\n"));
         assert!(!exposition.contains("bitcoin_block_found_time_seconds{"));
