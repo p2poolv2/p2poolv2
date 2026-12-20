@@ -279,12 +279,16 @@ impl MetricsActor {
     /// Uses entry().or_default() to preserve existing worker stats on reconnect.
     ///
     /// Counts this connection as open. The worker stays active until the last
-    /// open connection closes.
+    /// open connection closes. The session best share resets only when the
+    /// first open connection authorizes, so a second connection does not
+    /// wipe the best share of a worker that never disconnected.
     fn worker_authorized(&mut self, btcaddress: String, workername: String) {
-        *self
+        let connections = self
             .worker_connections
             .entry((btcaddress.clone(), workername.clone()))
-            .or_insert(0) += 1;
+            .or_insert(0);
+        *connections += 1;
+        let first_connection = *connections == 1;
         let worker = self
             .metrics
             .users
@@ -294,7 +298,9 @@ impl MetricsActor {
             .entry(workername)
             .or_default();
         worker.active = true;
-        worker.best_share = 0;
+        if first_connection {
+            worker.best_share = 0;
+        }
     }
 
     /// Decrement pool wide worker counts, if worker found as authorised. Unauthorised workers are not counted.
@@ -1022,6 +1028,54 @@ mod tests {
             .workers
             .get("rig1")
             .unwrap();
+        assert!(worker.active);
+    }
+
+    #[tokio::test]
+    async fn test_second_connection_keeps_worker_best_share() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let handle = start_metrics(log_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+
+        //* First connection authorizes and finds a share.
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+        handle
+            .record_share_accepted(
+                SimplePplnsShare {
+                    user_id: 1,
+                    difficulty: 1000,
+                    btcaddress: Some("miner1".to_string()),
+                    workername: Some("rig1".to_string()),
+                    n_time: 1000,
+                    job_id: "job1".to_string(),
+                    extranonce2: "extra1".to_string(),
+                    nonce: "nonce1".to_string(),
+                },
+                5000,
+            )
+            .await
+            .unwrap();
+
+        //* A second connection authorizes while the first stays open.
+        handle
+            .increment_worker_count("miner1".to_string(), "rig1".to_string())
+            .await
+            .unwrap();
+
+        //* The session best survives because the worker never disconnected.
+        let metrics = handle.get_metrics().await;
+        let worker = metrics
+            .users
+            .get("miner1")
+            .unwrap()
+            .workers
+            .get("rig1")
+            .unwrap();
+        assert_eq!(worker.best_share, 5000);
         assert!(worker.active);
     }
 
