@@ -689,11 +689,12 @@ pub(crate) struct StratumContext {
 }
 
 /// Handles a single connection to the Stratum server.  Serves the
-/// session until the connection ends, then marks the session's worker
-/// inactive.
+/// session until the connection ends, then counts that connection down.
 ///
-/// The worker is marked inactive however the connection ends, including
-/// when it ends with a read or message error, which is then returned.
+/// The worker is marked inactive when its last open connection closes,
+/// including when a connection ends with a read or message error, which
+/// is then returned. A connection that never authorized does not change
+/// the count. The cleanup call still runs.
 #[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
 async fn handle_connection<R, W, T: TimeProvider>(
     reader: R,
@@ -728,10 +729,14 @@ where
         session,
     )
     .await;
+    let counted_btcaddress = session
+        .btcaddress
+        .clone()
+        .filter(|_| session.worker_counted);
     let _ = ctx
         .metrics
         .decrement_worker_count(
-            session.btcaddress.clone(),
+            counted_btcaddress,
             session.workername.clone().unwrap_or_default(),
         )
         .await;
@@ -1015,7 +1020,7 @@ mod stratum_server_tests {
     use rcgen::generate_simple_self_signed;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, BufWriter, duplex};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
     use tokio::sync::mpsc;
     use tokio_rustls::TlsConnector;
     use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -1592,6 +1597,230 @@ mod stratum_server_tests {
         assert!(
             !worker.active,
             "a reset after authorize should mark the worker inactive"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_connection_stays_active_while_another_connection_is_open() {
+        let btcaddress = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string();
+        let subscribe_message =
+            SimpleRequest::new_subscribe(1, "agent".to_string(), "1.0".to_string(), None);
+        let subscribe_str = serde_json::to_string(&subscribe_message).unwrap();
+        let authorize_message =
+            SimpleRequest::new_authorize(2, btcaddress.clone(), Some("test_password".to_string()));
+        let authorize_str = serde_json::to_string(&authorize_message).unwrap();
+
+        let stats_dir = tempfile::tempdir().unwrap();
+        let metrics_handle = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let tracker_handle = start_tracker_actor();
+        let (_mock_rpc_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        let (emissions_tx, _emissions_rx) = mpsc::channel(10);
+        let (pplns_shares_tx, _pplns_shares_rx) = mpsc::channel(10);
+
+        let (client_read, server_write) = duplex(4096);
+        let (mut client_write, server_read) = duplex(4096);
+        let reader = tokio::io::BufReader::new(server_read);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8091);
+        let (_message_tx, message_rx) = mpsc::channel(10);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (_template_tx, template_rx) = watch::channel(None);
+        let ctx = StratumContext {
+            tracker_handle: tracker_handle.clone(),
+            bitcoindrpc_client: BitcoindRpcClient::new(
+                &bitcoinrpc_config.url,
+                &bitcoinrpc_config.username,
+                &bitcoinrpc_config.password,
+            )
+            .unwrap(),
+            start_difficulty: 10000,
+            minimum_difficulty: 1,
+            maximum_difficulty: Some(2),
+            ignore_difficulty: false,
+            validate_addresses: true,
+            emissions_tx,
+            pplns_shares_tx,
+            network: bitcoin::network::Network::Testnet4,
+            metrics: metrics_handle.clone(),
+            chain_store_handle: chain_store_handle.clone(),
+            mode: PoolMode::P2poolv2,
+            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
+        };
+        let open_connection = tokio::spawn(async move {
+            handle_connection(
+                reader,
+                server_write,
+                addr,
+                message_rx,
+                shutdown_rx,
+                DEFAULT_VERSION_MASK,
+                ctx,
+                &SystemTimeProvider {},
+                template_rx,
+            )
+            .await
+        });
+
+        client_write
+            .write_all(format!("{subscribe_str}\n{authorize_str}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response_lines = tokio::io::BufReader::new(client_read);
+        let mut line = String::new();
+        // Subscribe sends two lines: its response, then a difficulty.
+        response_lines.read_line(&mut line).await.unwrap();
+        response_lines.read_line(&mut line).await.unwrap();
+        // The third line is the authorize response. The worker is counted
+        // before it is sent.
+        line.clear();
+        response_lines.read_line(&mut line).await.unwrap();
+        let authorize_response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(authorize_response["id"], 2);
+
+        let pool_metrics = metrics_handle.get_metrics().await;
+        assert!(
+            pool_metrics.users[&btcaddress].workers[""].active,
+            "the open connection should mark the worker active"
+        );
+
+        let mut closing_reader = tokio_test::io::Builder::new()
+            .read(format!("{subscribe_str}\n").as_bytes())
+            .read(format!("{authorize_str}\n").as_bytes())
+            .read_error(io::Error::from(io::ErrorKind::ConnectionReset))
+            .build();
+        let closing_buf = tokio::io::BufReader::new(&mut closing_reader);
+        let mut closing_writer = Vec::new();
+        let closing_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8092);
+        let (_closing_message_tx, closing_message_rx) = mpsc::channel(10);
+        let (_closing_shutdown_tx, closing_shutdown_rx) = oneshot::channel();
+        let (closing_emissions_tx, _closing_emissions_rx) = mpsc::channel(10);
+        let (closing_pplns_tx, _closing_pplns_rx) = mpsc::channel(10);
+        let (_closing_template_tx, closing_template_rx) = watch::channel(None);
+        let closing_ctx = StratumContext {
+            tracker_handle: tracker_handle.clone(),
+            bitcoindrpc_client: BitcoindRpcClient::new(
+                &bitcoinrpc_config.url,
+                &bitcoinrpc_config.username,
+                &bitcoinrpc_config.password,
+            )
+            .unwrap(),
+            start_difficulty: 10000,
+            minimum_difficulty: 1,
+            maximum_difficulty: Some(2),
+            ignore_difficulty: false,
+            validate_addresses: true,
+            emissions_tx: closing_emissions_tx,
+            pplns_shares_tx: closing_pplns_tx,
+            network: bitcoin::network::Network::Testnet4,
+            metrics: metrics_handle.clone(),
+            chain_store_handle,
+            mode: PoolMode::P2poolv2,
+            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
+        };
+        let closing_result = handle_connection(
+            closing_buf,
+            &mut closing_writer,
+            closing_addr,
+            closing_message_rx,
+            closing_shutdown_rx,
+            DEFAULT_VERSION_MASK,
+            closing_ctx,
+            &SystemTimeProvider {},
+            closing_template_rx,
+        )
+        .await;
+        assert!(closing_result.is_err());
+
+        let pool_metrics = metrics_handle.get_metrics().await;
+        assert!(
+            pool_metrics.users[&btcaddress].workers[""].active,
+            "one open connection should keep the worker active"
+        );
+
+        drop(client_write);
+        let open_result = open_connection.await.unwrap();
+        assert!(open_result.is_ok());
+        let pool_metrics = metrics_handle.get_metrics().await;
+        assert!(
+            !pool_metrics.users[&btcaddress].workers[""].active,
+            "the last connection closing should mark the worker inactive"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_authorize_does_not_lower_the_open_connection_count() {
+        let btcaddress = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string();
+        let stats_dir = tempfile::tempdir().unwrap();
+        let metrics_handle = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+        metrics_handle
+            .increment_worker_count(btcaddress.clone(), String::new())
+            .await
+            .unwrap();
+
+        let subscribe_message =
+            SimpleRequest::new_subscribe(1, "agent".to_string(), "1.0".to_string(), None);
+        let subscribe_str = serde_json::to_string(&subscribe_message).unwrap();
+        let authorize_message =
+            SimpleRequest::new_authorize(2, btcaddress.clone(), Some("test_password".to_string()));
+        let authorize_str = serde_json::to_string(&authorize_message).unwrap();
+        let mut mock_reader = tokio_test::io::Builder::new()
+            .read(format!("{subscribe_str}\n").as_bytes())
+            .read(format!("{authorize_str}\n").as_bytes())
+            .build();
+        let buf_reader = tokio::io::BufReader::new(&mut mock_reader);
+        let mut writer = Vec::new();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8093);
+        let (_message_tx, message_rx) = mpsc::channel(10);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let tracker_handle = start_tracker_actor();
+        let (_mock_rpc_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        let (emissions_tx, _emissions_rx) = mpsc::channel(10);
+        let (pplns_shares_tx, _pplns_shares_rx) = mpsc::channel(10);
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(false).await;
+        let (_template_tx, template_rx) = watch::channel(None);
+        let ctx = StratumContext {
+            tracker_handle,
+            bitcoindrpc_client: BitcoindRpcClient::new(
+                &bitcoinrpc_config.url,
+                &bitcoinrpc_config.username,
+                &bitcoinrpc_config.password,
+            )
+            .unwrap(),
+            start_difficulty: 10000,
+            minimum_difficulty: 1,
+            maximum_difficulty: Some(2),
+            ignore_difficulty: false,
+            validate_addresses: true,
+            emissions_tx,
+            pplns_shares_tx,
+            network: bitcoin::network::Network::Testnet4,
+            metrics: metrics_handle.clone(),
+            chain_store_handle,
+            mode: PoolMode::P2poolv2,
+            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
+        };
+        let result = handle_connection(
+            buf_reader,
+            &mut writer,
+            addr,
+            message_rx,
+            shutdown_rx,
+            DEFAULT_VERSION_MASK,
+            ctx,
+            &SystemTimeProvider {},
+            template_rx,
+        )
+        .await;
+        assert!(result.is_err());
+
+        let pool_metrics = metrics_handle.get_metrics().await;
+        assert!(
+            pool_metrics.users[&btcaddress].workers[""].active,
+            "a failed authorize should not clear the open worker"
         );
     }
 
