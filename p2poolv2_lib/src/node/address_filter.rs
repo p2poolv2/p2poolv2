@@ -116,6 +116,15 @@ pub fn extract_listen_port(listen_address: &str) -> Option<u16> {
     extract_tcp_port(&multiaddr)
 }
 
+/// Returns true if the multiaddr contains a loopback IP address.
+pub fn is_loopback_multiaddr(address: &Multiaddr) -> bool {
+    address.iter().any(|protocol| match protocol {
+        Protocol::Ip4(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
 /// Extracts a non-zero TCP port from a parsed multiaddr.
 /// Returns None if no TCP component is present or the port is 0.
 pub fn extract_tcp_port(address: &Multiaddr) -> Option<u16> {
