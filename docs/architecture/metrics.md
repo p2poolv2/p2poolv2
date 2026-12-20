@@ -39,7 +39,7 @@ organise/confirm -> MetricsActor (effort accumulator) ----------|
                                                                  |
 JobTracker (latest job template) --- live read at scrape -------+--> GET /metrics
 confirmed chain work (get_total_work) --- live read at scrape --|
-FoundBlocks CF (get_found_blocks) --- live read at scrape ------|
+FoundBlocks CF (get_latest_found_blocks) --- live read ---------|
 node actor (Command::GetP2pHealth) --- live read at scrape -----|
                                                                  |
 PplnsWindow (planned) --- live read at scrape ------------------'
@@ -57,9 +57,8 @@ series count bounded:
   `pplns_hashrate_distribution`) are bounded by the number of pool
   participants. Acceptable, but watch the active worker count.
 - Block hashes are exposed only through `bitcoin_block_found_time_seconds`,
-  one series per bitcoin block the pool has found. Blocks are rare, so
-  this stays small while letting Grafana list every block with explorer
-  links.
+  with at most 100 series per scrape. Grafana can link each displayed
+  block to a block explorer.
 
 ## Metric reference
 
@@ -134,8 +133,11 @@ blocks carried by uncles.
 - **Never deleted.** A share chain reorg does not undo a bitcoin block,
   so entries are kept and the counter is monotonic. Whether a block
   stayed on the bitcoin main chain is left to the block explorer.
-- **Not limited by Prometheus retention.** Every scrape carries the full
-  list, so an instant query always shows every found block.
+- **Recent blocks.** Each scrape exposes gauges for the latest 100
+  entries by bitcoin height. The store counts all keys for
+  `bitcoin_blocks_found_total` and decodes only the entries it returns.
+  The limit affects the Grafana table and leaves the full history in
+  the store.
 
 The stratum submit handler still submits the block to bitcoind on a local
 find; it records nothing.
