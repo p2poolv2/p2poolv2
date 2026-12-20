@@ -528,7 +528,9 @@ mod tests {
     use p2poolv2_lib::stratum::work::block_template::BlockTemplate;
     use p2poolv2_lib::stratum::work::coinbase::parse_address;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
-    use p2poolv2_lib::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
+    use p2poolv2_lib::test_utils::{
+        TestShareBlockBuilder, build_confirmed_test_chain_with, setup_test_chain_store_handle,
+    };
     use std::collections::HashMap;
     use std::str::FromStr;
     use std::sync::Arc;
@@ -659,6 +661,30 @@ mod tests {
 
         assert!(exposition.contains("bitcoin_blocks_found_total 0\n"));
         assert!(!exposition.contains("bitcoin_block_found_time_seconds{"));
+    }
+
+    #[tokio::test]
+    async fn test_metrics_exposes_all_100_found_blocks() {
+        let (state, _temp_dir) = build_test_state(NodeHandle::new_for_test()).await;
+        let header = genesis_block(Network::Regtest).header;
+        build_confirmed_test_chain_with(&state.chain_store_handle, 100, |share, height| {
+            share.header.bitcoin_header = header;
+            share.header.bitcoin_height = height as u64;
+        })
+        .await;
+
+        let exposition = metrics(State(state)).await;
+
+        assert!(exposition.contains("bitcoin_blocks_found_total 100\n"));
+        assert_eq!(
+            exposition
+                .matches("bitcoin_block_found_time_seconds{")
+                .count(),
+            100
+        );
+        let first = exposition.find("height=\"1\"").unwrap();
+        let last = exposition.find("height=\"100\"").unwrap();
+        assert!(first < last);
     }
 
     #[tokio::test]
