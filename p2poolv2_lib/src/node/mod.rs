@@ -814,6 +814,7 @@ mod tests {
     use crate::node::request_response_handler::block_fetcher::create_block_fetcher_channel;
     use crate::node::response_worker::create_response_worker_channel;
     use crate::node::validation_worker::create_validation_channel;
+    use crate::test_utils::free_dual_stack_port;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
     use libp2p::core::transport::timeout::TransportTimeoutError;
@@ -1338,6 +1339,22 @@ mod tests {
         let event = SwarmEvent::NewListenAddr {
             listener_id: ListenerId::next(),
             address: "/ip4/127.0.0.1/tcp/45678".parse().unwrap(),
+        };
+        node.handle_swarm_event(event).unwrap();
+
+        let observed: Multiaddr = "/ip4/93.184.216.34/tcp/54321".parse().unwrap();
+        node.try_confirm_external_address(&observed);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_configured_loopback_listen_address_is_not_advertised() {
+        let listen_address = format!("/ip4/127.0.0.1/tcp/{}", free_dual_stack_port());
+        let mut node = build_test_node(build_test_config(&listen_address, None));
+        let event = SwarmEvent::NewListenAddr {
+            listener_id: ListenerId::next(),
+            address: listen_address.parse().unwrap(),
         };
         node.handle_swarm_event(event).unwrap();
 

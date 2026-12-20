@@ -110,9 +110,13 @@ pub fn is_routable_multiaddr(address: &Multiaddr) -> bool {
 
 /// Extracts the TCP port from a multiaddr string (e.g. "/ip4/0.0.0.0/tcp/6884").
 /// Returns None if the string is not a valid multiaddr, has no TCP component,
-/// or the port is 0 (ephemeral).
+/// the port is 0 (ephemeral), or the address is loopback, which other hosts
+/// cannot reach.
 pub fn extract_listen_port(listen_address: &str) -> Option<u16> {
     let multiaddr: Multiaddr = listen_address.parse().ok()?;
+    if is_loopback_multiaddr(&multiaddr) {
+        return None;
+    }
     extract_tcp_port(&multiaddr)
 }
 
@@ -295,6 +299,12 @@ mod tests {
     #[test]
     fn test_extract_listen_port_from_ipv6() {
         assert_eq!(extract_listen_port("/ip6/::0/tcp/9999"), Some(9999));
+    }
+
+    #[test]
+    fn test_extract_listen_port_returns_none_for_loopback() {
+        assert_eq!(extract_listen_port("/ip4/127.0.0.1/tcp/6884"), None);
+        assert_eq!(extract_listen_port("/ip6/::1/tcp/6884"), None);
     }
 
     #[test]
