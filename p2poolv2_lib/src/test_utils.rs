@@ -287,6 +287,17 @@ pub async fn build_confirmed_test_chain(
     chain_store_handle: &ChainStoreHandle,
     length: usize,
 ) -> Vec<ShareBlock> {
+    build_confirmed_test_chain_with(chain_store_handle, length, |_, _| {}).await
+}
+
+/// Build a confirmed test chain, customizing each share above genesis
+/// before confirmation so its stored data reflects the changes.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn build_confirmed_test_chain_with(
+    chain_store_handle: &ChainStoreHandle,
+    length: usize,
+    customize: impl Fn(&mut ShareBlock, usize),
+) -> Vec<ShareBlock> {
     let genesis = genesis_for_tests();
     chain_store_handle
         .init_or_setup_genesis(genesis.clone())
@@ -304,6 +315,7 @@ pub async fn build_confirmed_test_chain(
             ))
             .build();
         block.template_merkle_branches = vec![TxMerkleNode::from_byte_array([height as u8; 32])];
+        customize(&mut block, height);
         confirm_test_block(chain_store_handle, &block).await;
         blocks.push(block);
     }
