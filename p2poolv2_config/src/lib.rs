@@ -477,13 +477,15 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub blocked_ips: Vec<String>,
     /// Optional external address override for nodes behind NAT.
-    /// If set, this address is advertised to peers via the identify protocol.
+    /// If set, this address is advertised to peers via the identify protocol
+    /// unless `disable_advertise` is true.
     /// Format: Multiaddr string, e.g. "/ip4/203.0.113.1/tcp/6884"
     #[serde(default)]
     pub external_address: Option<String>,
-    /// Stop telling peers an address to reach this node at. Not read from the
-    /// config yet.
-    #[serde(skip, default)]
+    /// Stop telling peers an address to reach this node at. Set true to send
+    /// none, not even `external_address`. Connected peers still see the IP
+    /// address a connection comes from.
+    #[serde(default)]
     pub disable_advertise: bool,
     // Fall back to the built-in DNS seeds for this network when no peer is
     // connected. Seeds are queried at startup without dial_peers, or 10s
@@ -1271,6 +1273,20 @@ mod tests {
         assert!(config.electrum.enabled);
         assert_eq!(config.electrum.hostname, "127.0.0.3");
         assert_eq!(config.electrum.port, 50202);
+    }
+
+    #[test]
+    fn disable_advertise_defaults_to_false_when_absent() {
+        let config = Config::load("../config.sample.toml").unwrap();
+        assert!(!config.network.disable_advertise);
+    }
+
+    #[test]
+    fn env_override_enables_disable_advertise() {
+        with_var("P2POOL_NETWORK__DISABLE_ADVERTISE", Some("true"), || {
+            let config = Config::load("../config.sample.toml").unwrap();
+            assert!(config.network.disable_advertise);
+        });
     }
 
     #[test]
