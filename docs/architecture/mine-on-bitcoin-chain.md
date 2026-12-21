@@ -523,18 +523,21 @@ affected.
 ### A gap that exists today
 
 `BlockReceiver` buffers a share whose parent or uncles are not ready in
-`pending`, a `HashMap` with no capacity limit and no expiry
-(`block_receiver.rs`). A share naming a random parent hash passes every
-check at receipt and then waits forever. One 100 TH/s machine can grow
-that map by about 4 MB a second, on every node it connects to. This is
-independent of issue #652 and should be fixed on its own.
+`pending`, a `HashMap` capped at `MAX_PENDING_BLOCKS` (one fetch batch,
+so at most about 200 MB) that evicts the longest-waiting block when full
+(`block_receiver.rs`). A share naming a random parent hash still passes
+every check at receipt and waits until it is evicted. One 100 TH/s
+machine can refill the buffer in under a minute on every node it
+connects to, pushing out honest blocks that are waiting for their
+parents; those are requested again at the next block fetch. This is
+independent of issue #652; change 1 below closes it.
 
 ### Changes
 
 | Change | Required | Stops |
 |---|---|---|
 | 1. Drop a share whose parent or uncle header is unknown, instead of buffering it (recovery is the existing missing-parent header request) | yes, independent of #652 | fabricated-parent floods (today's gap) |
-| 2. Cap the parent-wait buffer, evicting the longest-waiting entry, and drop entries whose parent fell below `current_prune_height()` | yes, independent of #652 | memory exhaustion from withheld bodies |
+| 2. Cap the parent-wait buffer, evicting the longest-waiting entry (done), and drop entries whose parent fell below `current_prune_height()` (still planned) | yes, independent of #652 | memory exhaustion from withheld bodies |
 | 3. Drop shares whose bitcoin prev is unknown, with a bounded, expiring cache of dropped hashes | yes, for #652 | memory cost of fabricated-prev shares, and repeat fetches of them |
 | 4. Cap carried headers per share and per batch in the decoder (about 100), check them locally, stop at the first failure, cache failed hashes | yes, for #652 | message size and header-check load: a fabricated header costs one local check, no RPC |
 | 5. Disconnect a peer whose share still has an unknown bitcoin prev after its carried headers are checked | optional | bandwidth from one connection |
