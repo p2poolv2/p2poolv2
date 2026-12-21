@@ -33,7 +33,16 @@ const BLOCK_RECEIVER_CHANNEL_CAPACITY: usize = 8192;
 /// fetcher loads one batch of `FETCH_BATCH_SIZE` blocks at a time, so that
 /// many honest blocks can be waiting behind the first block of a batch. The
 /// cap is sized against the batch for that reason: a slow first block does
-/// not evict the rest of its batch. A block evicted from this set is not
+/// not evict the rest of its batch.
+///
+/// Honest blocks can still exceed one batch. The fetcher counts a block as
+/// done when it arrives, even if it only waits here, and it drops in-flight
+/// requests of a disconnected peer without retrying them. A parent lost that
+/// way, or answered with NotFound, lets the fetcher move on to later batches
+/// whose blocks all wait behind it. Eviction then removes honest blocks, and
+/// is not by itself a sign of an attack.
+///
+/// A block evicted from this set is not
 /// stored, so its body is requested again the next time a share-headers
 /// reply triggers a block fetch (on a handshake, on an inventory or share
 /// block naming an unknown header, or on the periodic sync retry), because

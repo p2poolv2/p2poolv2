@@ -178,6 +178,20 @@ uncle either has its **block body** stored or sits below `prune_height`
 `ChainStoreHandle::all_block_and_uncle_data_available`. `drive_descendants`
 re-checks and releases buffered blocks each time one commits.
 
+`pending` is capped at `MAX_PENDING_BLOCKS` (one fetch batch,
+`FETCH_BATCH_SIZE`). When it is full, the block that has waited
+longest is evicted, and its hash is removed from the `descendants`
+lists of its parent and uncles. Blocks waiting on the evicted block
+stay buffered, and so does its own `descendants` entry, so they are
+released when it is stored after being fetched again. An
+evicted block is not stored, so the next missing-body scan
+(`get_candidate_blocks_missing_data`, run when a share-headers reply
+triggers a block fetch) requests it again. Honest blocks can exceed
+one batch: a parent lost to a peer disconnect or a NotFound lets the
+fetcher move on to later batches whose blocks all wait behind it.
+Eviction then costs a re-download, which that scan already performs
+for every block still waiting here, not a stall.
+
 Gating on bodies rather than header status is what makes ancestry data an
 induction: every ancestor down to the prune boundary has its body, so the
 Outputs CF holds the transactions of every block a descendant may spend from.
@@ -403,6 +417,12 @@ worker, so a deeper queue buys no throughput and only widens the zone-tiering
 window. `PENDING_BLOCKS_CAPACITY` is sized at twice the channel because a child
 can sit a full channel ahead of its parent, and overflow there drops a block
 that is already stored and will not be re-fetched.
+
+The BlockReceiver's `pending` buffer also holds whole `ShareBlock`s,
+before they are stored. It is capped at `MAX_PENDING_BLOCKS` (1000)
+entries, so at most about 200 MB of bodies. Unlike the organise
+worker's buffer, an entry it evicts is not stored yet and is fetched
+again (see "BlockReceiver ancestry gate").
 
 ## BlockHeight Column Family Key Schema
 
