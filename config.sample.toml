@@ -27,7 +27,14 @@ max_requests_per_second = 100
 dial_timeout_secs = 10
 # Optional external address for nodes behind NAT. If set, this address
 # is advertised to peers instead of auto-detecting from identify observations.
+# Ignored when disable_advertise is true.
 # external_address = "/ip4/203.0.113.1/tcp/6884"
+# Set true if your port is closed, so that this node does not tell peers
+# an address to reach it at, not even external_address. Peers you connect
+# to still see your IP address. A peer that already knows an address for
+# this node can share it. Leave this false if your port is reachable: the
+# network needs reachable nodes.
+# disable_advertise = false
 
 [store]
 path = "./store.db"
