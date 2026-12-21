@@ -10,7 +10,7 @@ use libp2p::ping;
 use libp2p::request_response::ProtocolSupport;
 use libp2p::{
     Multiaddr, PeerId, identify,
-    identity::Keypair,
+    identity::{Keypair, PublicKey},
     kad::{self, store::MemoryStore},
     swarm::NetworkBehaviour,
 };
@@ -25,6 +25,15 @@ use std::time::Duration;
 
 /// Interval between ping probes sent to each connected peer
 const PING_INTERVAL_SECS: u64 = 30;
+
+fn build_identify_config(
+    protocol_version: String,
+    local_public_key: PublicKey,
+) -> identify::Config {
+    identify::Config::new(protocol_version, local_public_key)
+        .with_agent_version(format!("p2poolv2/{}", env!("CARGO_PKG_VERSION")))
+        .with_push_listen_addr_updates(true)
+}
 
 // Combine the behaviors we want to use
 #[derive(NetworkBehaviour)]
@@ -71,12 +80,10 @@ impl P2PoolBehaviour {
             kad::Behaviour::with_config(local_key.public().to_peer_id(), store, kad_config);
         kademlia_behaviour.set_mode(Some(kad::Mode::Server));
 
-        let identify_config = identify::Config::new(
+        let identify_config = build_identify_config(
             network_prologue(config.stratum.chain, genesis_hash),
             local_key.public(),
-        )
-        .with_agent_version(format!("p2poolv2/{}", env!("CARGO_PKG_VERSION")))
-        .with_push_listen_addr_updates(true);
+        );
         let identify_behaviour = identify::Behaviour::new(identify_config);
 
         let limits_config = connection_limits::ConnectionLimits::default()
