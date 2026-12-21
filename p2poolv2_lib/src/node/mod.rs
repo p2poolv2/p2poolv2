@@ -188,7 +188,8 @@ struct Node {
     connection_tracker: ConnectionTracker,
     /// Whether an external address has been confirmed and advertised
     external_address_confirmed: bool,
-    /// Cached TCP listen port extracted from config
+    /// Cached TCP port of a listener other hosts may reach. None for a
+    /// loopback listener.
     listen_port: Option<u16>,
     /// Whether kademlia bootstrap has been triggered at least once
     has_bootstrapped_kad: bool,
@@ -474,6 +475,7 @@ impl Node {
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!("Listening on {address:?}");
                 if self.listen_port.is_none()
+                    && !address_filter::is_loopback_multiaddr(&address)
                     && let Some(port) = address_filter::extract_tcp_port(&address)
                 {
                     info!("Resolved actual listen port: {port}");
@@ -812,10 +814,11 @@ mod tests {
     use crate::node::request_response_handler::block_fetcher::create_block_fetcher_channel;
     use crate::node::response_worker::create_response_worker_channel;
     use crate::node::validation_worker::create_validation_channel;
+    use crate::test_utils::free_dual_stack_port;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
     use libp2p::core::transport::timeout::TransportTimeoutError;
-    use libp2p::core::transport::{DialOpts as TransportDialOpts, PortUse, Transport};
+    use libp2p::core::transport::{DialOpts as TransportDialOpts, ListenerId, PortUse, Transport};
     use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
     use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
@@ -1319,7 +1322,7 @@ mod tests {
         let mut node = build_test_node(config);
         assert!(node.listen_port.is_none());
 
-        let resolved_addr: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/45678".parse().unwrap();
+        let resolved_addr: libp2p::Multiaddr = "/ip4/192.168.1.10/tcp/45678".parse().unwrap();
         let event = SwarmEvent::NewListenAddr {
             listener_id: libp2p::core::transport::ListenerId::next(),
             address: resolved_addr,
@@ -1327,6 +1330,38 @@ mod tests {
         node.handle_swarm_event(event).unwrap();
 
         assert_eq!(node.listen_port, Some(45678));
+    }
+
+    #[tokio::test]
+    async fn test_loopback_listener_is_not_advertised() {
+        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+        let mut node = build_test_node(config);
+        let event = SwarmEvent::NewListenAddr {
+            listener_id: ListenerId::next(),
+            address: "/ip4/127.0.0.1/tcp/45678".parse().unwrap(),
+        };
+        node.handle_swarm_event(event).unwrap();
+
+        let observed: Multiaddr = "/ip4/93.184.216.34/tcp/54321".parse().unwrap();
+        node.try_confirm_external_address(&observed);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_configured_loopback_listen_address_is_not_advertised() {
+        let listen_address = format!("/ip4/127.0.0.1/tcp/{}", free_dual_stack_port());
+        let mut node = build_test_node(build_test_config(&listen_address, None));
+        let event = SwarmEvent::NewListenAddr {
+            listener_id: ListenerId::next(),
+            address: listen_address.parse().unwrap(),
+        };
+        node.handle_swarm_event(event).unwrap();
+
+        let observed: Multiaddr = "/ip4/93.184.216.34/tcp/54321".parse().unwrap();
+        node.try_confirm_external_address(&observed);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
     }
 
     fn ping_failure(peer: PeerId, connection: ConnectionId) -> libp2p::ping::Event {

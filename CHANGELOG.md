@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/metrics` leaves out its store-backed series instead, and `/health`
   is never limited.
 
+### Fixed
+
+- A node listening only on loopback no longer advertises its public IP
+  automatically. Behind a local forwarder, set
+  `network.external_address`.
+
 ## [v0.20.0] - 2026-12-17
 
 This release adds an optional TLS listener for stratum and reports
