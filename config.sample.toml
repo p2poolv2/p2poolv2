@@ -35,6 +35,9 @@ dial_timeout_secs = 10
 # this node can share it. Leave this false if your port is reachable: the
 # network needs reachable nodes.
 # disable_advertise = false
+# For outbound-only peering, set listen_address = "" above. The node then
+# accepts no incoming connections. It also advertises no address, unless
+# external_address is set and disable_advertise is false.
 
 [store]
 path = "./store.db"
