@@ -188,11 +188,26 @@ pub enum PeersCommands {
     },
 }
 
-/// Run the selected command. DOT output requires a local database.
+/// Reject argument combinations clap cannot express. DOT output reads
+/// the local database, so --dot requires --db-path. A clap `requires`
+/// does not see a global --db-path given before the subcommand.
+fn validate(cli: &Cli) -> Result<(), &'static str> {
+    match &cli.command {
+        Some(
+            Commands::Shares { dot: true, .. }
+            | Commands::Candidates { dot: true, .. }
+            | Commands::Dag { dot: true, .. },
+        ) if cli.db_path.is_none() => Err("--dot requires --db-path"),
+        _ => Ok(()),
+    }
+}
+
+/// Run the selected command after validating its arguments.
 pub async fn run() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
+    validate(&cli)?;
 
     match &cli.command {
         Some(Commands::Address {
@@ -218,13 +233,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or("Config file required for peers commands. Use --config")?;
             let config = Config::load(config_path)?;
             commands::peers::execute(command, &config.api).await?;
-        }
-        Some(
-            Commands::Shares { dot: true, .. }
-            | Commands::Candidates { dot: true, .. }
-            | Commands::Dag { dot: true, .. },
-        ) if cli.db_path.is_none() => {
-            return Err("--dot requires --db-path".into());
         }
         Some(
             Commands::Info
@@ -354,4 +362,49 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_dot_without_db_path_is_rejected() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "shares", "--dot"]).unwrap();
+        assert_eq!(validate(&cli), Err("--dot requires --db-path"));
+    }
+
+    #[test]
+    fn candidates_dot_without_db_path_is_rejected() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "candidates", "--dot"]).unwrap();
+        assert_eq!(validate(&cli), Err("--dot requires --db-path"));
+    }
+
+    #[test]
+    fn dag_dot_without_db_path_is_rejected() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "dag", "--dot"]).unwrap();
+        assert_eq!(validate(&cli), Err("--dot requires --db-path"));
+    }
+
+    #[test]
+    fn shares_without_dot_or_db_path_is_accepted() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "shares"]).unwrap();
+        assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn dot_accepts_db_path_before_subcommand() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "--db-path", "/store", "shares", "--dot"])
+            .unwrap();
+        assert_eq!(cli.db_path.as_deref(), Some("/store"));
+        assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn dot_accepts_db_path_after_subcommand() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "shares", "--dot", "--db-path", "/store"])
+            .unwrap();
+        assert_eq!(cli.db_path.as_deref(), Some("/store"));
+        assert_eq!(validate(&cli), Ok(()));
+    }
 }
