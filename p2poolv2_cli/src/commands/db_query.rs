@@ -25,9 +25,16 @@ pub fn open_store(db_path: &str) -> Result<Store, Box<dyn Error>> {
         .map_err(|error| format!("Failed to open database at {db_path}: {error}").into())
 }
 
-/// Query chain info directly from the store.
-/// A reopened store has the genesis hash in the confirmed index at height zero.
+/// Query chain info directly from the store and print it as JSON.
 pub fn info(store: &Store) -> Result<(), Box<dyn Error>> {
+    let response = info_response(store)?;
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+/// Build the JSON body the `info` command prints.
+/// A reopened store has the genesis hash in the confirmed index at height zero.
+fn info_response(store: &Store) -> Result<Value, Box<dyn Error>> {
     let chain_tip_height = match store.get_top_confirmed_height() {
         Ok(height) => Some(height),
         Err(StoreError::NotFound(_)) => None,
@@ -60,16 +67,14 @@ pub fn info(store: &Store) -> Result<(), Box<dyn Error>> {
             .map(|h| h.to_string())
     });
 
-    let response = serde_json::json!({
+    Ok(serde_json::json!({
         "genesis_blockhash": genesis_blockhash,
         "chain_tip_height": chain_tip_height,
         "total_work": total_work,
         "chain_tip_blockhash": chain_tip_blockhash,
         "top_candidate_height": top_candidate_height,
         "top_candidate_blockhash": top_candidate_blockhash,
-    });
-    println!("{}", serde_json::to_string_pretty(&response)?);
-    Ok(())
+    }))
 }
 
 /// Query confirmed shares directly from the store.
@@ -677,7 +682,9 @@ mod tests {
     use bitcoin::hashes::Hash as HashTrait;
     use p2poolv2_lib::store::dag_store::UncleInfo;
     use p2poolv2_lib::test_utils::make_test_share_program;
-    use p2poolv2_lib::test_utils::{genesis_for_tests, setup_test_chain_store_handle};
+    use p2poolv2_lib::test_utils::{
+        build_confirmed_test_chain, genesis_for_tests, setup_test_chain_store_handle,
+    };
 
     /// Helper: set up a store with genesis and return the Store reference and temp dir.
     /// The ChainStoreHandle populates the store; we then query it directly via Store.
@@ -716,6 +723,35 @@ mod tests {
         let (store, _temp_dir) = setup_store_with_genesis().await;
         let result = info(&store);
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_info_response_reports_genesis_after_read_only_reopen() {
+        let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 1).await;
+        drop(chain_store_handle);
+
+        //* Read-only reopen, as the offline CLI does: no in-memory genesis hash.
+        let store = open_store(temp_dir.path().to_str().unwrap()).unwrap();
+        let response = info_response(&store).unwrap();
+
+        //* Genesis comes from the confirmed index, not from the tip share.
+        let genesis = blocks[0].block_hash().to_string();
+        assert_eq!(response["genesis_blockhash"], genesis);
+    }
+
+    #[tokio::test]
+    async fn test_info_response_reports_confirmed_tip_after_read_only_reopen() {
+        let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 1).await;
+        drop(chain_store_handle);
+
+        let store = open_store(temp_dir.path().to_str().unwrap()).unwrap();
+        let response = info_response(&store).unwrap();
+
+        let tip = blocks[1].block_hash().to_string();
+        assert_eq!(response["chain_tip_height"], 1);
+        assert_eq!(response["chain_tip_blockhash"], tip);
     }
 
     // --- shares tests ---
