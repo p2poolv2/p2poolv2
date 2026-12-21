@@ -249,6 +249,9 @@ async fn health_check() -> String {
 /// node has stopped; the scrape then omits the P2P series rather than hang.
 const P2P_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Maximum number of individual bitcoin blocks in a Prometheus scrape.
+const MAX_FOUND_BLOCK_METRICS: usize = 100;
+
 async fn metrics(State(state): State<Arc<AppState>>) -> String {
     //  Get base metrics
     let pool_metrics = state.metrics_handle.get_metrics().await;
@@ -271,9 +274,9 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
     //* Both store-backed series come from one gated read on a blocking
     //* thread. When the API is at its read limit the scrape still answers,
-    //* without these series, like the P2P health timeout below. The found
-    //* blocks list grows without bound, so its exposition is also built on
-    //* the blocking thread while the read slot is held.
+    //* without these series, like the P2P health timeout below.
+    //* Count every key for the lifetime counter, but decode only the
+    //* most recent blocks for the individual gauges.
     let chain_store_handle = state.chain_store_handle.clone();
     let chain = state.app_config.chain;
     let store_series = run_store_read(&state.store_reads, move || {
@@ -281,8 +284,8 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
             .is_current()
             .then(|| chain_store_handle.get_total_work());
         let found_blocks = chain_store_handle
-            .get_found_blocks()
-            .map(|found_blocks| found_blocks_exposition(&found_blocks, chain));
+            .get_latest_found_blocks(MAX_FOUND_BLOCK_METRICS, usize::MAX)
+            .map(|blocks| found_blocks_exposition(&blocks.found_blocks, blocks.counted, chain));
         Ok((total_work, found_blocks))
     })
     .await;
@@ -335,31 +338,29 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
     exposition
 }
 
-/// Exposition for the bitcoin blocks found by the pool.
+/// Exposition for the bitcoin blocks found by the pool. The store
+/// returns the newest blocks first. Emit them in ascending height order.
 ///
-/// Emits a counter of all found blocks and one gauge line per block, set to
+/// Emits a counter of all found blocks and one gauge per supplied block, set to
 /// its bitcoin header time and labeled with blockhash, height, miner and the
 /// bitcoin chain so Grafana can list the blocks and link each to the block
 /// explorer for that chain. The network label uses bitcoin core's chain names
 /// (main, testnet4, testnet5, signet, regtest), so testnet5 blocks are not
 /// labeled testnet4. Entries are never deleted from the store, so the counter
 /// is monotonic.
-fn found_blocks_exposition(found_blocks: &[FoundBlock], chain: Chain) -> String {
+fn found_blocks_exposition(found_blocks: &[FoundBlock], total: usize, chain: Chain) -> String {
     let mut output = String::with_capacity(256 + found_blocks.len() * 256);
     output.push_str(
         "# HELP bitcoin_blocks_found_total Total number of bitcoin blocks found by the pool\n",
     );
     output.push_str("# TYPE bitcoin_blocks_found_total counter\n");
-    output.push_str(&format!(
-        "bitcoin_blocks_found_total {}\n",
-        found_blocks.len()
-    ));
+    output.push_str(&format!("bitcoin_blocks_found_total {total}\n"));
     output.push_str(
         "# HELP bitcoin_block_found_time_seconds Bitcoin header time of a block found by the pool, labeled with blockhash, height, miner and network\n",
     );
     output.push_str("# TYPE bitcoin_block_found_time_seconds gauge\n");
     let network_name = chain.as_str();
-    for found_block in found_blocks {
+    for found_block in found_blocks.iter().rev() {
         output.push_str(&format!(
             "bitcoin_block_found_time_seconds{{blockhash=\"{}\",height=\"{}\",miner=\"{}\",network=\"{}\"}} {}\n",
             found_block.bitcoin_blockhash,
@@ -601,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn test_found_blocks_exposition_lists_each_block() {
+    fn test_found_blocks_exposition_keeps_total_independent_of_rows() {
         let found_blocks = vec![FoundBlock {
             bitcoin_height: 840000,
             bitcoin_blockhash: bitcoin::BlockHash::from_str(
@@ -616,13 +617,11 @@ mod tests {
             miner_bitcoin_address: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
         }];
 
-        let exposition = found_blocks_exposition(&found_blocks, Chain::Main);
+        let exposition = found_blocks_exposition(&found_blocks, 101, Chain::Main);
 
-        assert!(
-            exposition.contains(
-                "# TYPE bitcoin_blocks_found_total counter\nbitcoin_blocks_found_total 1\n"
-            )
-        );
+        assert!(exposition.contains(
+            "# TYPE bitcoin_blocks_found_total counter\nbitcoin_blocks_found_total 101\n"
+        ));
         assert!(exposition.contains("# TYPE bitcoin_block_found_time_seconds gauge\n"));
         assert!(exposition.contains(
             "bitcoin_block_found_time_seconds{blockhash=\"0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5\",height=\"840000\",miner=\"bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh\",network=\"main\"} 1713571767\n"
@@ -647,7 +646,7 @@ mod tests {
             miner_bitcoin_address: "tb1qpzjmukvv5vulz640jlust6j345ghw2p8hwl6e4".to_string(),
         }];
 
-        let exposition = found_blocks_exposition(&found_blocks, Chain::Testnet5);
+        let exposition = found_blocks_exposition(&found_blocks, 1, Chain::Testnet5);
 
         assert!(exposition.contains("network=\"testnet5\"} 1794379121\n"));
         assert!(!exposition.contains("network=\"testnet4\""));
@@ -655,7 +654,7 @@ mod tests {
 
     #[test]
     fn test_found_blocks_exposition_with_no_blocks() {
-        let exposition = found_blocks_exposition(&[], Chain::Testnet4);
+        let exposition = found_blocks_exposition(&[], 0, Chain::Testnet4);
 
         assert!(exposition.contains("bitcoin_blocks_found_total 0\n"));
         assert!(!exposition.contains("bitcoin_block_found_time_seconds{"));
