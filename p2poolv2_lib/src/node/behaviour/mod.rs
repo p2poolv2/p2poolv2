@@ -29,10 +29,12 @@ const PING_INTERVAL_SECS: u64 = 30;
 fn build_identify_config(
     protocol_version: String,
     local_public_key: PublicKey,
+    disable_advertise: bool,
 ) -> identify::Config {
     identify::Config::new(protocol_version, local_public_key)
         .with_agent_version(format!("p2poolv2/{}", env!("CARGO_PKG_VERSION")))
         .with_push_listen_addr_updates(true)
+        .with_hide_listen_addrs(disable_advertise)
 }
 
 // Combine the behaviors we want to use
@@ -83,6 +85,7 @@ impl P2PoolBehaviour {
         let identify_config = build_identify_config(
             network_prologue(config.stratum.chain, genesis_hash),
             local_key.public(),
+            config.network.disable_advertise,
         );
         let identify_behaviour = identify::Behaviour::new(identify_config);
 
@@ -163,5 +166,26 @@ impl From<Infallible> for P2PoolBehaviourEvent {
     fn from(event: Infallible) -> Self {
         // Infallible can never be constructed, so this is unreachable.
         match event {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identify_config_hides_listen_addresses_when_advertising_is_disabled() {
+        let local_key = Keypair::generate_ed25519();
+        let config = build_identify_config("test".to_string(), local_key.public(), true);
+
+        assert!(config.hide_listen_addrs());
+    }
+
+    #[test]
+    fn identify_config_keeps_listen_addresses_when_advertising_is_enabled() {
+        let local_key = Keypair::generate_ed25519();
+        let config = build_identify_config("test".to_string(), local_key.public(), false);
+
+        assert!(!config.hide_listen_addrs());
     }
 }
