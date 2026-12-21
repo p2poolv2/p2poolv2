@@ -481,6 +481,10 @@ pub struct NetworkConfig {
     /// Format: Multiaddr string, e.g. "/ip4/203.0.113.1/tcp/6884"
     #[serde(default)]
     pub external_address: Option<String>,
+    /// Stop telling peers an address to reach this node at. Not read from the
+    /// config yet.
+    #[serde(skip, default)]
+    pub disable_advertise: bool,
     // Fall back to the built-in DNS seeds for this network when no peer is
     // connected. Seeds are queried at startup without dial_peers, or 10s
     // after startup when dial_peers are set but none connected. Set false
@@ -517,6 +521,7 @@ impl Default for NetworkConfig {
             dial_timeout_secs: 10,
             blocked_ips: vec![],
             external_address: None,
+            disable_advertise: false,
             dns_seed: true,
         }
     }

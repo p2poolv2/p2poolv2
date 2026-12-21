@@ -852,6 +852,7 @@ mod tests {
             dial_timeout_secs: 2,
             blocked_ips: vec![],
             external_address: None,
+            disable_advertise: false,
             dns_seed: false,
         };
         network_config.dial_peers = vec![unreachable_peer];
@@ -973,6 +974,7 @@ mod tests {
                 dial_timeout_secs: 2,
                 blocked_ips: vec![],
                 external_address,
+                disable_advertise: false,
                 dns_seed: false,
             },
             bitcoinrpc: BitcoinRpcConfig {
