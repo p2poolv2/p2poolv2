@@ -503,8 +503,10 @@ At 6 hours a run deletes about 2,160 heights, and the node holds between
     returns only heights above the deleted range; its doc says so.
   - `organise_block`, `detach_candidate_branch` and
     `reorg_candidate_from_candidate` read only above the confirmed tip.
-- **Parent-wait buffer.** Eviction (`mine-on-bitcoin-chain.md` change 2) is
-  still pending; when it lands it should use `prune_height`.
+- **Parent-wait buffer.** The count cap with longest-waiting eviction
+  (`mine-on-bitcoin-chain.md` change 2) has landed. Dropping entries whose
+  parent fell below the prune target is still pending; when it lands it
+  should use `prune_height`.
 
 ### Reorg Depth Limit
 
