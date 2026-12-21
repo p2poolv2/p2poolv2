@@ -241,6 +241,24 @@ impl SimNode {
         self.metrics.get_metrics().await.stale_shares_dropped_total
     }
 
+    /// Wait until the node is connected to at least `count` peers. Returns
+    /// whether it was within `timeout`.
+    ///
+    /// A node broadcasts a share only to the peers connected when it is
+    /// mined, and a peer that misses a share holds its descendants until a
+    /// sync retry fetches it. Waiting for the connections before mining keeps
+    /// a test from depending on that retry.
+    pub async fn wait_for_peers(&self, count: usize, timeout: Duration) -> bool {
+        let node_handle = self.node_handle.as_ref().expect("node is running");
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut connected = node_handle.get_peers().await.unwrap().len() >= count;
+        while !connected && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            connected = node_handle.get_peers().await.unwrap().len() >= count;
+        }
+        connected
+    }
+
     /// Hash of the confirmed tip.
     pub fn confirmed_tip(&self) -> bitcoin::BlockHash {
         self.chain_store_handle.get_chain_tip().unwrap()

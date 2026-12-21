@@ -43,6 +43,10 @@ async fn test_nodes_mining_concurrently_converge() {
     let mut node_a = SimNode::start(node_a_config, 1).await;
     let mut node_b = SimNode::start(node_b_config, 2).await;
     let mut node_c = SimNode::start(node_c_config, 3).await;
+    assert!(
+        node_a.wait_for_peers(2, SYNC_TIMEOUT).await,
+        "B and C did not both connect to A"
+    );
 
     tokio::join!(
         node_a.mine_shares(6),
@@ -172,6 +176,10 @@ async fn test_late_joiner_catches_moving_tip_and_mines() {
 
     //* C joins, and B keeps mining while C syncs.
     let mut node_c = SimNode::start(node_c_config, 2).await;
+    assert!(
+        node_b.wait_for_peers(1, SYNC_TIMEOUT).await,
+        "C did not connect to B"
+    );
     let b_tip = node_b.mine_shares(3).await;
     assert!(
         wait_until(SYNC_TIMEOUT, || node_c.confirmed_tip() == b_tip).await,

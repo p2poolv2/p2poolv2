@@ -36,6 +36,10 @@ async fn test_heavier_branch_from_rejoining_node_reaches_all_peers() {
         .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/6940".to_string()]);
     let mut node_b = SimNode::start(node_b_config, 1).await;
     let mut node_c = SimNode::start(node_c_config, 2).await;
+    assert!(
+        node_b.wait_for_peers(1, SYNC_TIMEOUT).await,
+        "C did not connect to B"
+    );
 
     //* B mines X; C follows it by relay.
     let x_tip = node_b.mine_shares(3).await;
