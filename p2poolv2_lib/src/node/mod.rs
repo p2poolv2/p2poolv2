@@ -1249,6 +1249,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalid_config_external_address_leaves_unconfirmed() {
+        let config = build_test_config("/ip4/127.0.0.1/tcp/0", Some("not-a-multiaddr".to_string()));
+        let node = build_test_node(config);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
+        assert!(!node.external_address_confirmed);
+    }
+
+    #[tokio::test]
     async fn test_try_confirm_from_routable_observation() {
         let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
         let mut node = build_test_node(config);
