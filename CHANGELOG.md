@@ -7,20 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.21.0] - 2026-12-21
+
+The release has no store migration and no share chain consensus
+change, so nodes do not all have to upgrade at the same time.
+
 ### Security
 
+- Blocks received before the body of their parent or an uncle are held
+  in a pending set capped at 1000 blocks. Earlier this was unbounded
+  and could be used to attack running nodes.
 - REST API handlers read the store and serialise their responses on
-  blocking threads, at most four at a time, so API traffic no longer
-  holds the tokio workers that process shares. A request that waits
-  more than two seconds for a read slot gets 503 with `Retry-After`.
-  `/metrics` leaves out its store-backed series instead, and `/health`
-  is never limited.
+  blocking threads. API traffic no longer holds the tokio workers that
+  process shares.
+
+### Changed
+
+- `/metrics` exposes found block gauges for the latest 100 bitcoin
+- Electrum closes the client connection when a scripthash is malformed
+  or its history cannot be read.
+- Failed outgoing peer dials are logged at debug instead of error.
+- Stratum logs a miner dropping its connection at debug. A line that
+  is too long or is not UTF-8 is logged once at warn.
+- The CLI `shares`, `candidates` and `dag` commands reject `--dot`
+  without `--db-path`. Earlier they ignored `--dot` and printed JSON.
+- The Nix flake uses nixpkgs 26.11.
 
 ### Fixed
 
 - A node listening only on loopback no longer advertises its public IP
   automatically. Behind a local forwarder, set
   `network.external_address`.
+- A stratum worker stays active while any of its connections is open.
+- A stratum connection that ends with a read error runs the same
+  cleanup as a normal disconnect, so the worker is marked inactive and
+  no longer lingers in the saved mertics and stats.
+- The CLI `info` command shows the genesis hash on an offline
+  database instead of null.
 
 ## [v0.20.0] - 2026-12-17
 
@@ -1644,7 +1667,8 @@ and existing share chain stores must be cleared.
 
 We used tags like hydrapool.v0.x.0 and we didn't keep a changelog.
 
-[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/p2poolv2/p2poolv2/compare/v0.21.0...HEAD
+[v0.21.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.20.0...v0.21.0
 [v0.20.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.1...v0.20.0
 [v0.19.1]: https://github.com/p2poolv2/p2poolv2/compare/v0.19.0...v0.19.1
 [v0.19.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.18.0...v0.19.0
