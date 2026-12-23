@@ -14,6 +14,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::{ShareValidator, validate_coinbase_only_at_index_zero};
+use bitcoin::BlockHash;
 use std::error::Error;
 use tokio::sync::oneshot;
 use tracing::{debug, error, warn};
@@ -29,6 +30,11 @@ use tracing::{debug, error, warn};
 /// BlockReceiver actor which buffers them until their dependency DAG is
 /// complete, validates ASERT difficulty, stores them, and sends them to
 /// the validation worker.
+///
+/// The block fetcher's request for this hash is cleared only for a stored
+/// block or one that passed the arrival gates. A block rejected at a gate
+/// leaves the request open, so a peer sending a bad copy cannot cancel the
+/// fetch of the real block.
 pub async fn handle_share_block(
     share_block: ShareBlock,
     chain_store_handle: &ChainStoreHandle,
@@ -41,19 +47,16 @@ pub async fn handle_share_block(
 
     let block_hash = share_block.block_hash();
 
-    // Notify the block fetcher unconditionally so it clears any
-    // in-flight request for this hash. This must happen regardless of
-    // whether the block is new, duplicate, or invalid -- otherwise
-    // the fetcher times out and retries forever.
-    let _ = block_fetcher_handle
-        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
-        .await;
+    // Clear the fetcher's request only for a stored block or one that
+    // passes the arrival gates. A bad copy must not cancel the fetch of
+    // the real block; an open request is retried after its timeout.
 
     // Block already stored: skip the add but re-trigger validation if
     // the block has not been confirmed yet. This handles the case where
     // the process restarted after storing a block but before validation
     // completed.
     if chain_store_handle.share_block_exists(&block_hash) {
+        clear_block_fetch(block_fetcher_handle, block_hash).await;
         if !chain_store_handle.is_block_confirmed(&block_hash) {
             debug!("Share block {block_hash} in store but not confirmed, re-sending to validation");
             if let Err(send_error) = validation_tx
@@ -116,6 +119,8 @@ pub async fn handle_share_block(
         return Err(format!("Share block has a coinbase after index 0: {validation_error}").into());
     }
 
+    clear_block_fetch(block_fetcher_handle, block_hash).await;
+
     // Send to BlockReceiver actor for dependency buffering, ASERT
     // validation, storage, and forwarding to the validation worker.
     let (result_tx, result_rx) = oneshot::channel();
@@ -137,6 +142,18 @@ pub async fn handle_share_block(
             Err(format!("BlockReceiver dropped result: {recv_error}").into())
         }
     }
+}
+
+/// Tell the block fetcher it no longer needs to fetch `block_hash`.
+///
+/// Call only once the block is stored or has passed the arrival gates: a
+/// copy that fails a gate may be a bad copy of a block we still want, and
+/// clearing its fetch would let any peer cancel the download of the real
+/// block. A request left open is retried by the fetcher's timeout.
+async fn clear_block_fetch(block_fetcher_handle: &BlockFetcherHandle, block_hash: BlockHash) {
+    let _ = block_fetcher_handle
+        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+        .await;
 }
 
 #[cfg(test)]
@@ -307,7 +324,7 @@ mod tests {
             mut validation_rx,
             block_receiver_handle,
             block_fetcher_handle,
-            _block_fetcher_rx,
+            mut block_fetcher_rx,
         ) = test_handles();
         let result = handle_share_block(
             share_block,
@@ -328,6 +345,15 @@ mod tests {
             ValidationEvent::ValidateShareBlock(_) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
+        }
+
+        //* A stored block needs no fetch, so its request is cleared
+        let fetcher_event = block_fetcher_rx
+            .try_recv()
+            .expect("Expected BlockRequestCompleted event for unconfirmed duplicate");
+        match fetcher_event {
+            BlockFetcherEvent::BlockRequestCompleted(hash) => assert_eq!(hash, block_hash),
+            other => panic!("Expected BlockRequestCompleted, got: {other}"),
         }
     }
 
@@ -386,13 +412,12 @@ mod tests {
             "No validation event expected for invalid header"
         );
 
-        let fetcher_event = block_fetcher_rx
-            .try_recv()
-            .expect("Expected BlockRequestCompleted event even for invalid block");
-        match fetcher_event {
-            BlockFetcherEvent::BlockRequestCompleted(hash) => assert_eq!(hash, block_hash),
-            other => panic!("Expected BlockRequestCompleted, got: {other}"),
-        }
+        //* A bad copy must leave the fetch open, so the real block is still
+        //* requested
+        assert!(
+            block_fetcher_rx.try_recv().is_err(),
+            "a block failing the arrival header check must not clear its fetch"
+        );
     }
 
     /// An oversized block is rejected at the DoS gate, before the BlockReceiver
@@ -439,7 +464,7 @@ mod tests {
 
         let (validation_tx, _validation_rx) = validation_worker::create_validation_channel();
         let (block_receiver_handle, mut block_receiver_rx) = create_block_receiver_channel();
-        let (block_fetcher_handle, _block_fetcher_rx) = create_block_fetcher_channel();
+        let (block_fetcher_handle, mut block_fetcher_rx) = create_block_fetcher_channel();
 
         let result = handle_share_block(
             share_block,
@@ -462,6 +487,10 @@ mod tests {
         assert!(
             block_receiver_rx.try_recv().is_err(),
             "a block whose transactions are not the ones its hash commits to must not be buffered"
+        );
+        assert!(
+            block_fetcher_rx.try_recv().is_err(),
+            "a block whose body does not match its header must not clear its fetch"
         );
     }
 
@@ -497,7 +526,7 @@ mod tests {
 
         let (validation_tx, _validation_rx) = validation_worker::create_validation_channel();
         let (block_receiver_handle, mut block_receiver_rx) = create_block_receiver_channel();
-        let (block_fetcher_handle, _block_fetcher_rx) = create_block_fetcher_channel();
+        let (block_fetcher_handle, mut block_fetcher_rx) = create_block_fetcher_channel();
 
         let result = handle_share_block(
             share_block,
@@ -517,6 +546,10 @@ mod tests {
         assert!(
             block_receiver_rx.try_recv().is_err(),
             "a block not bound to its proof of work must not be buffered"
+        );
+        assert!(
+            block_fetcher_rx.try_recv().is_err(),
+            "a block failing its coinbase proof must not clear its fetch"
         );
     }
 
@@ -580,14 +613,12 @@ mod tests {
             "No validation event expected for an oversized block"
         );
 
-        // The fetcher is still cleared so it does not retry the request forever.
-        let fetcher_event = block_fetcher_rx
-            .try_recv()
-            .expect("Expected BlockRequestCompleted even for an oversized block");
-        match fetcher_event {
-            BlockFetcherEvent::BlockRequestCompleted(hash) => assert_eq!(hash, block_hash),
-            other => panic!("Expected BlockRequestCompleted, got: {other}"),
-        }
+        // The fetch stays open, so a bad copy cannot cancel the real
+        // block's download.
+        assert!(
+            block_fetcher_rx.try_recv().is_err(),
+            "an oversized block must not clear its fetch"
+        );
     }
 
     #[tokio::test]
@@ -676,7 +707,7 @@ mod tests {
 
         let (validation_tx, mut validation_rx) = validation_worker::create_validation_channel();
         let (block_receiver_handle, mut block_receiver_rx) = create_block_receiver_channel();
-        let (block_fetcher_handle, _block_fetcher_rx) = create_block_fetcher_channel();
+        let (block_fetcher_handle, mut block_fetcher_rx) = create_block_fetcher_channel();
 
         //* Stand in for the BlockReceiver: accept a buffered block, and report
         //* whether one arrived once the handle is dropped
@@ -716,6 +747,10 @@ mod tests {
         assert!(
             error.contains("only index 0"),
             "expected a coinbase position rejection, got: {error}"
+        );
+        assert!(
+            block_fetcher_rx.try_recv().is_err(),
+            "a block with a coinbase after index 0 must not clear its fetch"
         );
     }
 }
