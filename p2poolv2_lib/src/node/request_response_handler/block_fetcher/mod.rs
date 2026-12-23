@@ -68,9 +68,10 @@ pub enum BlockFetcherEvent {
     },
     /// A block request completed (received or already stored) and can be removed from in-flight.
     BlockRequestCompleted(BlockHash),
-    /// A peer answered NotFound for a block. Clears the request only when
-    /// it is in flight to that same peer.
-    BlockNotFound {
+    /// A peer answered without a usable block: NotFound, or a block that
+    /// failed the arrival gates. Clears the request only when it is in
+    /// flight to that same peer.
+    BlockNotDelivered {
         blockhash: BlockHash,
         peer_id: PeerId,
     },
@@ -97,8 +98,8 @@ impl fmt::Display for BlockFetcherEvent {
             BlockFetcherEvent::BlockRequestCompleted(hash) => {
                 write!(formatter, "BlockRequestCompleted({hash})")
             }
-            BlockFetcherEvent::BlockNotFound { blockhash, peer_id } => {
-                write!(formatter, "BlockNotFound({blockhash}, peer={peer_id})")
+            BlockFetcherEvent::BlockNotDelivered { blockhash, peer_id } => {
+                write!(formatter, "BlockNotDelivered({blockhash}, peer={peer_id})")
             }
             BlockFetcherEvent::PeersUpdated(peers) => {
                 write!(formatter, "PeersUpdated({} peers)", peers.len())
@@ -205,8 +206,8 @@ impl BlockFetcher {
                             self.dispatch_pending_requests().await;
                             self.refill_pending_from_backlog().await;
                         }
-                        Some(BlockFetcherEvent::BlockNotFound { blockhash, peer_id }) => {
-                            self.handle_block_not_found(blockhash, peer_id);
+                        Some(BlockFetcherEvent::BlockNotDelivered { blockhash, peer_id }) => {
+                            self.handle_block_not_delivered(blockhash, peer_id);
                             self.dispatch_pending_requests().await;
                             self.refill_pending_from_backlog().await;
                         }
@@ -287,13 +288,15 @@ impl BlockFetcher {
         self.queued.remove(&blockhash);
     }
 
-    /// Handle a NotFound answer for `blockhash` from `peer_id`.
+    /// Handle an answer from `peer_id` that delivered no usable block for
+    /// `blockhash`: a NotFound, or a block that failed the arrival gates.
     ///
-    /// Only the peer the request is in flight to can clear it. A NotFound
-    /// from any other peer, or for a hash not in flight, is ignored, so a
-    /// peer cannot cancel a fetch it was never asked for. An ignored
-    /// request still completes or times out on its own.
-    fn handle_block_not_found(&mut self, blockhash: BlockHash, peer_id: PeerId) {
+    /// Only the peer the request is in flight to can clear it; header sync
+    /// lists the hash again if it is still missing. An answer from any other
+    /// peer, or for a hash not in flight, is ignored, so a peer cannot cancel
+    /// a fetch it was never asked for. An ignored request still completes or
+    /// times out on its own.
+    fn handle_block_not_delivered(&mut self, blockhash: BlockHash, peer_id: PeerId) {
         let requested_from_peer = self
             .in_flight
             .get(&blockhash)
@@ -301,7 +304,7 @@ impl BlockFetcher {
         if requested_from_peer {
             self.handle_block_request_completed(blockhash);
         } else {
-            debug!("Ignoring NotFound for {blockhash} from peer {peer_id} that was not asked");
+            debug!("Ignoring undelivered block {blockhash} from peer {peer_id} that was not asked");
         }
     }
 
@@ -1024,7 +1027,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_block_fetcher_not_found_from_asked_peer_clears_request() {
+    async fn test_block_fetcher_not_delivered_from_asked_peer_clears_request() {
         let (_block_fetcher_tx, block_fetcher_rx) = create_block_fetcher_channel();
         let (swarm_tx, _swarm_rx) = mpsc::channel(32);
         let mut fetcher = BlockFetcher::new(block_fetcher_rx, swarm_tx);
@@ -1038,7 +1041,7 @@ mod tests {
             .await;
         assert_eq!(fetcher.in_flight[&blockhash].peer_id, peer_id);
 
-        fetcher.handle_block_not_found(blockhash, peer_id);
+        fetcher.handle_block_not_delivered(blockhash, peer_id);
 
         assert!(
             !fetcher.in_flight.contains_key(&blockhash),
@@ -1051,7 +1054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_block_fetcher_not_found_from_unasked_peer_is_ignored() {
+    async fn test_block_fetcher_not_delivered_from_unasked_peer_is_ignored() {
         let (_block_fetcher_tx, block_fetcher_rx) = create_block_fetcher_channel();
         let (swarm_tx, _swarm_rx) = mpsc::channel(32);
         let mut fetcher = BlockFetcher::new(block_fetcher_rx, swarm_tx);
@@ -1067,7 +1070,7 @@ mod tests {
         assert_eq!(fetcher.in_flight[&blockhash].peer_id, asked_peer);
 
         //* A peer that was never asked names the hash in a NotFound
-        fetcher.handle_block_not_found(blockhash, other_peer);
+        fetcher.handle_block_not_delivered(blockhash, other_peer);
 
         assert_eq!(
             fetcher.in_flight[&blockhash].peer_id, asked_peer,
