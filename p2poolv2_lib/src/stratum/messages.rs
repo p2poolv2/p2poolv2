@@ -8,7 +8,7 @@ use std::vec;
 
 use crate::stratum::error::StratumErrorCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// JSON-RPC ID can be a number, string, or null.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +119,12 @@ pub struct SuggestDifficulty<'a> {
 }
 
 /// Struct for mining.configure messages
-/// These messages have mixed types in params and those are defined in MiningConfigureParams.
+///
+/// Extension parameters stay as raw JSON values so unsupported extensions
+/// (including parameters with types this server does not implement) do not
+/// prevent the request from deserializing. The configure handler parses the
+/// supported version-rolling parameters explicitly and declines malformed
+/// values.
 ///
 /// mining.configure params example:
 /// params: [["minimum-difficulty", "version-rolling"], {<min diff object>, {version rolling object}}]
@@ -129,31 +134,7 @@ pub struct MiningConfigure<'a> {
     pub id: Id,
     #[serde(borrow)]
     pub method: Cow<'a, String>,
-    #[serde(borrow)]
-    pub params: Cow<'a, (Vec<String>, MiningConfigureParams<'a>)>,
-}
-
-/// The object part of the mining.configure messages
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct MiningConfigureParams<'a> {
-    #[serde(
-        rename = "minimum-difficulty.value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub minimum_difficulty_value: Option<u32>,
-
-    #[serde(
-        rename = "version-rolling.mask",
-        skip_serializing_if = "Option::is_none",
-        borrow
-    )]
-    pub version_rolling_mask: Cow<'a, Option<String>>,
-
-    #[serde(
-        rename = "version-rolling.min-bit-count",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub version_rolling_min_bit_count: Option<u32>,
+    pub params: (Vec<String>, Map<String, Value>),
 }
 
 /// Response represents a Stratum response message from the server to the client
@@ -329,19 +310,32 @@ impl<'a> MiningConfigure<'a> {
         version_rolling_min_bit_count: Option<u32>,
         minimum_difficulty_value: Option<u32>,
     ) -> Request<'a> {
-        let params = (
-            vec!["version-rolling".to_string()],
-            MiningConfigureParams {
-                minimum_difficulty_value,
-                version_rolling_mask: Cow::Owned(version_rolling_mask),
-                version_rolling_min_bit_count,
-            },
-        );
+        let mut configure_params = Map::new();
+        if let Some(minimum_difficulty_value) = minimum_difficulty_value {
+            configure_params.insert(
+                "minimum-difficulty.value".to_string(),
+                json!(minimum_difficulty_value),
+            );
+        }
+        if let Some(version_rolling_mask) = version_rolling_mask {
+            configure_params.insert(
+                "version-rolling.mask".to_string(),
+                Value::String(version_rolling_mask),
+            );
+        }
+        if let Some(version_rolling_min_bit_count) = version_rolling_min_bit_count {
+            configure_params.insert(
+                "version-rolling.min-bit-count".to_string(),
+                json!(version_rolling_min_bit_count),
+            );
+        }
+
+        let params = (vec!["version-rolling".to_string()], configure_params);
 
         Request::MiningConfigureRequest(MiningConfigure {
             id: Id::Number(id),
             method: Cow::Owned("mining.configure".to_string()),
-            params: Cow::Owned(params),
+            params,
         })
     }
 }
@@ -741,12 +735,35 @@ mod tests {
 
     #[test]
     fn test_new_version_rolling_configure() {
-        let message =
-            MiningConfigure::new_version_rolling_configure(42, Some("00000fff".into()), None, None);
+        let message = MiningConfigure::new_version_rolling_configure(
+            42,
+            Some("00000fff".into()),
+            Some(2),
+            None,
+        );
         let serialized_message = serde_json::to_string(&message).unwrap();
         assert_eq!(
             serialized_message,
-            r#"{"id":42,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"00000fff"}]}"#
+            r#"{"id":42,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"00000fff","version-rolling.min-bit-count":2}]}"#
+        );
+    }
+
+    #[test]
+    fn test_mining_configure_deserializes_raw_extension_params() {
+        let message = serde_json::from_str::<Request>(
+            r#"{"id":1,"method":"mining.configure","params":[["minimum-difficulty","version-rolling","unknown-extension"],{"minimum-difficulty.value":1.5,"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":2,"unknown-extension.value":{"nested":[true,null]}}]}"#,
+        )
+        .unwrap();
+
+        let request = match message {
+            Request::MiningConfigureRequest(request) => request,
+            _ => panic!("Expected MiningConfigureRequest"),
+        };
+
+        assert_eq!(request.params.1["minimum-difficulty.value"], json!(1.5));
+        assert_eq!(
+            request.params.1["unknown-extension.value"],
+            json!({"nested": [true, null]})
         );
     }
 }

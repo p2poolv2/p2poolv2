@@ -56,7 +56,7 @@ pub struct StratumServer {
     pub ignore_difficulty: bool,
     pub validate_addresses: bool,
     pub network: bitcoin::Network,
-    pub version_mask: i32,
+    pub version_mask: u32,
     pub max_connections: Option<u32>,
     pub wait_for_chain_sync: bool,
     pub mode: PoolMode,
@@ -82,7 +82,7 @@ pub struct StratumServerBuilder {
     ignore_difficulty: Option<bool>,
     validate_addresses: Option<bool>,
     network: Option<bitcoin::Network>,
-    version_mask: Option<i32>,
+    version_mask: Option<u32>,
     max_connections: Option<Option<u32>>,
     wait_for_chain_sync: Option<bool>,
     shutdown_rx: Option<oneshot::Receiver<()>>,
@@ -137,7 +137,7 @@ impl StratumServerBuilder {
         self
     }
 
-    pub fn version_mask(mut self, version_mask: i32) -> Self {
+    pub fn version_mask(mut self, version_mask: u32) -> Self {
         self.version_mask = Some(version_mask);
         self
     }
@@ -567,7 +567,7 @@ async fn accept_connection(
     addr: SocketAddr,
     connections_handle: &ClientConnectionsHandle,
     ctx: StratumContext,
-    version_mask: i32,
+    version_mask: u32,
     template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
     connection_permit: OwnedSemaphorePermit,
 ) {
@@ -601,7 +601,7 @@ async fn spawn_connection_handler<R, W>(
     client_address: SocketAddr,
     connections_handle: &ClientConnectionsHandle,
     ctx: StratumContext,
-    version_mask: i32,
+    version_mask: u32,
     template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
     connection_permit: OwnedSemaphorePermit,
 ) where
@@ -702,7 +702,7 @@ async fn handle_connection<R, W, T: TimeProvider>(
     addr: SocketAddr,
     message_rx: mpsc::Receiver<Arc<String>>,
     shutdown_rx: oneshot::Receiver<()>,
-    version_mask: i32,
+    version_mask: u32,
     ctx: StratumContext,
     time_provider: &T,
     template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
