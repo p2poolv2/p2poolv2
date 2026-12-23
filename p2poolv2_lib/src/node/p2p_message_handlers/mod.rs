@@ -126,6 +126,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
             let parent_hash = share_block.header.prev_share_blockhash;
             handle_share_block(
                 share_block,
+                ctx.peer,
                 &ctx.chain_store_handle,
                 ctx.validation_tx,
                 &ctx.block_receiver_handle,
@@ -188,6 +189,7 @@ pub async fn handle_response<C: Send + Sync>(
         }),
         Message::ShareBlock(share_block) => handle_share_block(
             share_block,
+            peer,
             &chain_store_handle,
             validation_tx,
             &block_receiver_handle,
@@ -204,7 +206,10 @@ pub async fn handle_response<C: Send + Sync>(
             match get_data {
                 GetData::Block(block_hash) => {
                     let _ = block_fetcher_handle
-                        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+                        .send(BlockFetcherEvent::BlockNotDelivered {
+                            blockhash: block_hash,
+                            peer_id: peer,
+                        })
                         .await;
                 }
                 GetData::Txid(_) => {}
@@ -929,12 +934,16 @@ mod tests {
 
         let event = block_fetcher_rx
             .try_recv()
-            .expect("Expected BlockRequestCompleted event from NotFound handler");
+            .expect("Expected BlockNotDelivered event from NotFound handler");
         match event {
-            BlockFetcherEvent::BlockRequestCompleted(hash) => {
-                assert_eq!(hash, block_hash);
+            BlockFetcherEvent::BlockNotDelivered {
+                blockhash,
+                peer_id: responding_peer,
+            } => {
+                assert_eq!(blockhash, block_hash);
+                assert_eq!(responding_peer, peer_id);
             }
-            other => panic!("Expected BlockRequestCompleted, got: {other}"),
+            other => panic!("Expected BlockNotDelivered, got: {other}"),
         }
     }
 
