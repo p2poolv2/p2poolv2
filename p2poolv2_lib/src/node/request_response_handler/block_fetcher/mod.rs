@@ -66,8 +66,14 @@ pub enum BlockFetcherEvent {
         peer_id: PeerId,
         use_peer: bool,
     },
-    /// A block request completed (received or not found) and can be removed from in-flight.
+    /// A block request completed (received or already stored) and can be removed from in-flight.
     BlockRequestCompleted(BlockHash),
+    /// A peer answered NotFound for a block. Clears the request only when
+    /// it is in flight to that same peer.
+    BlockNotFound {
+        blockhash: BlockHash,
+        peer_id: PeerId,
+    },
     /// Peers list updated -- used for round-robin distribution.
     PeersUpdated(Vec<PeerId>),
     /// A peer disconnected and should be removed from the selector.
@@ -90,6 +96,9 @@ impl fmt::Display for BlockFetcherEvent {
             ),
             BlockFetcherEvent::BlockRequestCompleted(hash) => {
                 write!(formatter, "BlockRequestCompleted({hash})")
+            }
+            BlockFetcherEvent::BlockNotFound { blockhash, peer_id } => {
+                write!(formatter, "BlockNotFound({blockhash}, peer={peer_id})")
             }
             BlockFetcherEvent::PeersUpdated(peers) => {
                 write!(formatter, "PeersUpdated({} peers)", peers.len())
@@ -196,6 +205,11 @@ impl BlockFetcher {
                             self.dispatch_pending_requests().await;
                             self.refill_pending_from_backlog().await;
                         }
+                        Some(BlockFetcherEvent::BlockNotFound { blockhash, peer_id }) => {
+                            self.handle_block_not_found(blockhash, peer_id);
+                            self.dispatch_pending_requests().await;
+                            self.refill_pending_from_backlog().await;
+                        }
                         Some(BlockFetcherEvent::PeersUpdated(peers)) => {
                             debug!("Peers list updated in block fetcher");
                             self.peer_selector.update_peers(peers);
@@ -271,6 +285,24 @@ impl BlockFetcher {
             self.peer_selector.record_completion(request.peer_id);
         }
         self.queued.remove(&blockhash);
+    }
+
+    /// Handle a NotFound answer for `blockhash` from `peer_id`.
+    ///
+    /// Only the peer the request is in flight to can clear it. A NotFound
+    /// from any other peer, or for a hash not in flight, is ignored, so a
+    /// peer cannot cancel a fetch it was never asked for. An ignored
+    /// request still completes or times out on its own.
+    fn handle_block_not_found(&mut self, blockhash: BlockHash, peer_id: PeerId) {
+        let requested_from_peer = self
+            .in_flight
+            .get(&blockhash)
+            .is_some_and(|request| request.peer_id == peer_id);
+        if requested_from_peer {
+            self.handle_block_request_completed(blockhash);
+        } else {
+            debug!("Ignoring NotFound for {blockhash} from peer {peer_id} that was not asked");
+        }
     }
 
     /// Remove a disconnected peer from the selector and drop any
@@ -989,6 +1021,62 @@ mod tests {
         );
         let tracked = fetcher.backlog.len() + fetcher.pending.len() + fetcher.in_flight.len();
         assert_eq!(tracked, 4, "no block should be tracked twice");
+    }
+
+    #[tokio::test]
+    async fn test_block_fetcher_not_found_from_asked_peer_clears_request() {
+        let (_block_fetcher_tx, block_fetcher_rx) = create_block_fetcher_channel();
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let mut fetcher = BlockFetcher::new(block_fetcher_rx, swarm_tx);
+
+        let peer_id = PeerId::random();
+        let blockhash = random_blockhash();
+
+        //* Dispatch puts the request in flight to the only peer
+        fetcher
+            .handle_fetch_blocks(vec![blockhash], peer_id, true)
+            .await;
+        assert_eq!(fetcher.in_flight[&blockhash].peer_id, peer_id);
+
+        fetcher.handle_block_not_found(blockhash, peer_id);
+
+        assert!(
+            !fetcher.in_flight.contains_key(&blockhash),
+            "the asked peer's NotFound must clear the in-flight request"
+        );
+        assert!(
+            !fetcher.queued.contains(&blockhash),
+            "the asked peer's NotFound must drop the hash from queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_block_fetcher_not_found_from_unasked_peer_is_ignored() {
+        let (_block_fetcher_tx, block_fetcher_rx) = create_block_fetcher_channel();
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let mut fetcher = BlockFetcher::new(block_fetcher_rx, swarm_tx);
+
+        let asked_peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let blockhash = random_blockhash();
+
+        //* Dispatch puts the request in flight to the asked peer only
+        fetcher
+            .handle_fetch_blocks(vec![blockhash], asked_peer, true)
+            .await;
+        assert_eq!(fetcher.in_flight[&blockhash].peer_id, asked_peer);
+
+        //* A peer that was never asked names the hash in a NotFound
+        fetcher.handle_block_not_found(blockhash, other_peer);
+
+        assert_eq!(
+            fetcher.in_flight[&blockhash].peer_id, asked_peer,
+            "an unasked peer's NotFound must leave the in-flight request intact"
+        );
+        assert!(
+            fetcher.queued.contains(&blockhash),
+            "an unasked peer's NotFound must leave the hash queued"
+        );
     }
 
     #[tokio::test]
