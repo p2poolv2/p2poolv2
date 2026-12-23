@@ -204,7 +204,10 @@ pub async fn handle_response<C: Send + Sync>(
             match get_data {
                 GetData::Block(block_hash) => {
                     let _ = block_fetcher_handle
-                        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+                        .send(BlockFetcherEvent::BlockNotFound {
+                            blockhash: block_hash,
+                            peer_id: peer,
+                        })
                         .await;
                 }
                 GetData::Txid(_) => {}
@@ -929,12 +932,16 @@ mod tests {
 
         let event = block_fetcher_rx
             .try_recv()
-            .expect("Expected BlockRequestCompleted event from NotFound handler");
+            .expect("Expected BlockNotFound event from NotFound handler");
         match event {
-            BlockFetcherEvent::BlockRequestCompleted(hash) => {
-                assert_eq!(hash, block_hash);
+            BlockFetcherEvent::BlockNotFound {
+                blockhash,
+                peer_id: responding_peer,
+            } => {
+                assert_eq!(blockhash, block_hash);
+                assert_eq!(responding_peer, peer_id);
             }
-            other => panic!("Expected BlockRequestCompleted, got: {other}"),
+            other => panic!("Expected BlockNotFound, got: {other}"),
         }
     }
 
