@@ -68,6 +68,7 @@ Returns information about the current share chain state.
 
 | Field                      | Type            | Description                                 |
 |----------------------------|-----------------|---------------------------------------------|
+| `version`                  | `string`        | P2Poolv2 node software version              |
 | `genesis_blockhash`        | `string\|null`  | Blockhash of the genesis share              |
 | `chain_tip_height`         | `number\|null`  | Height of the confirmed chain tip           |
 | `total_work`               | `string`        | Total accumulated work (hex)                |
