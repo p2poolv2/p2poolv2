@@ -165,6 +165,7 @@ mod tests {
             miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             miner_address: make_test_share_program(2),
             timestamp: 1_700_000_010,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
             height: Some(41),
         };
 

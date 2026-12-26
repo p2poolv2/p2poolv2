@@ -88,6 +88,7 @@ pub struct UncleInfoDisplay {
     /// Miner address, rendered for the configured network.
     pub miner_address: String,
     pub timestamp: u32,
+    pub bits: CompactTarget,
     pub height: Option<u32>,
 }
 
@@ -99,6 +100,7 @@ impl UncleInfoDisplay {
             miner_bitcoin_address: uncle.miner_bitcoin_address.clone(),
             miner_address: address_for(&uncle.miner_address, network),
             timestamp: uncle.timestamp,
+            bits: uncle.bits,
             height: uncle.height,
         }
     }
@@ -194,6 +196,7 @@ mod tests {
                 miner_bitcoin_address: "tb1qx6e0gj7q7xurl08cwnpmeve6w6zf4tw6vfwe3f".to_string(),
                 miner_address: make_test_share_program(2),
                 timestamp: 100,
+                bits: CompactTarget::from_consensus(0x1d00ffff),
                 height: Some(1),
             }],
         }
