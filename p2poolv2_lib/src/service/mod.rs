@@ -278,7 +278,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_per_peer_rate_limit_independence() {
         //! Two peers each get their own rate limiter (rate=1/s) with
         //! a 500ms ready timeout. Peer A exhausts its rate limit and
