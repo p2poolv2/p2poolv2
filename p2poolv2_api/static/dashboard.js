@@ -281,6 +281,7 @@ function dashboard() {
         },
 
         async fetchShares() {
+            var previousShares = new Set(this.shares);
             this.sharesError = "";
 
             try {
@@ -295,6 +296,15 @@ function dashboard() {
                 }
 
                 var data = await response.json();
+                if (this.shares.length > 0) {
+                    var snapshotHeight = data.shares[0]?.height ?? -1;
+                    var newerShares = this.shares.filter(
+                        (share) =>
+                            !previousShares.has(share) &&
+                            share.height > snapshotHeight,
+                    );
+                    data.shares = newerShares.concat(data.shares).slice(0, 1000);
+                }
                 this.shares = data.shares;
             } catch (err) {
                 this.sharesError = "Connection failed: " + err.message;
