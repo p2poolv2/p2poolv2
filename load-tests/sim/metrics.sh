@@ -42,8 +42,14 @@ echo "distinct block hash at height $H across nodes: $distinct  (1 = single conv
 # --- 2. share rate vs target (node 0's view of the shared main chain) ---
 echo "--- 2. main-chain share rate (node 0) ---"
 grep -E "to confirmed height [0-9]+:" "$RUN_DIR/node-0.log" 2>/dev/null \
-  | sed -E 's/.*T([0-9]{2}):([0-9]{2}):([0-9]{2}).*/\1 \2 \3/' \
-  | awk -v tr="$target_rate" '{t=$1*3600+$2*60+$3; if(NR==1)f=t; l=t; n++} END{
+  | sed -E 's/.*([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}).*/\1 \2 \3 \4 \5 \6/' \
+  | awk -v tr="$target_rate" '{
+      # Start in March so leap day comes last. March-July and August-December each span 153 days.
+      year = $1; month = $2 - 3
+      if (month < 0) { year--; month += 12 }
+      days = 365*year + int(year/4) - int(year/100) + int(year/400)
+      days += int((153*month + 2)/5) + $3
+      t=days*86400+$4*3600+$5*60+$6; if(NR==1)f=t; l=t; n++} END{
       if(n>1){span=l-f; printf "promotions=%d  span=%ds  rate=%.3f/s  (target %s/s)\n", n, span, (span>0?n/span:0), tr}
       else print "not enough promotions yet" }'
 
