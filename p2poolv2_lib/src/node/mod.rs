@@ -98,6 +98,7 @@ pub enum SwarmSend<C> {
     Dial(Multiaddr),
 }
 
+use connection_tracker::refill::OutboundRefill;
 use connection_tracker::{BlockedIps, ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
 use dial_filter::DialFilter;
 
@@ -186,6 +187,7 @@ struct Node {
     monitoring_event_sender: MonitoringEventSender,
     peer_reconnector: peer_reconnector::PeerReconnector,
     connection_tracker: ConnectionTracker,
+    outbound_refill: Option<OutboundRefill>,
     /// Whether an external address has been confirmed and advertised
     external_address_confirmed: bool,
     /// Cached TCP port of a listener other hosts may reach. None for a
@@ -356,6 +358,11 @@ impl Node {
             chain_store_handle,
             request_response_handler,
             monitoring_event_sender,
+            outbound_refill: if cfg!(feature = "experimental-outbound-refill") {
+                OutboundRefill::new(&config.network)
+            } else {
+                None
+            },
             connection_tracker: ConnectionTracker::new(blocked_ips)
                 .with_dial_peers(peer_reconnector.configured_addresses()),
             peer_reconnector,
@@ -416,10 +423,24 @@ impl Node {
         }
     }
 
+    /// Plan a single dial from the existing routing table, without I/O.
+    fn next_outbound_dial(&mut self) -> Option<DialOpts> {
+        let refill = self.outbound_refill.as_mut()?;
+        let network = self.swarm.network_info();
+        let counters = network.connection_counters();
+        refill.next_dial(
+            &self.connection_tracker,
+            &mut self.swarm.behaviour_mut().kademlia,
+            counters.num_established_outgoing(),
+            counters.num_pending_outgoing(),
+        )
+    }
+
     /// Dial any configured dial_peers that are not connected and have no dial
     /// in flight. Called once from Node::new and then on the reconnect timer.
     /// Each started dial's ConnectionId is handed to the reconnector so the
-    /// outcome can be matched back to it.
+    /// outcome can be matched back to it. After configured peers have had
+    /// priority, optionally fill one vacant slot from Kademlia.
     fn attempt_reconnections(&mut self) {
         let connected_dial_addresses = self.connection_tracker.connected_dial_addresses();
         let addresses = self
@@ -439,6 +460,11 @@ impl Node {
                     self.peer_reconnector.record_dial_failure(&address);
                 }
             }
+        }
+        if let Some(dial) = self.next_outbound_dial()
+            && let Err(error) = self.swarm.dial(dial)
+        {
+            debug!(%error, "Could not start discovered peer dial");
         }
     }
 
@@ -1048,6 +1074,83 @@ mod tests {
             "Expected external address {expected} not found in {external_addrs:?}"
         );
         assert!(node.external_address_confirmed);
+    }
+
+    mod outbound_refill {
+        use super::{Chain, PeerId, build_test_config, build_test_node};
+        #[cfg(feature = "experimental-outbound-refill")]
+        use futures::StreamExt;
+        #[cfg(feature = "experimental-outbound-refill")]
+        use libp2p::core::transport::{Transport, dummy::DummyTransport};
+        #[cfg(feature = "experimental-outbound-refill")]
+        use libp2p::swarm::{Config as SwarmConfig, DialError, Swarm, SwarmEvent, dummy};
+
+        #[cfg(not(feature = "experimental-outbound-refill"))]
+        #[tokio::test]
+        async fn test_refill_is_opt_in_even_when_dns_seeds_are_enabled() {
+            let mut config = build_test_config("", None);
+            config.network.dns_seed = true;
+            config.stratum.chain = Chain::Testnet5;
+            let node = build_test_node(config);
+            assert!(node.outbound_refill.is_none());
+        }
+
+        #[cfg(feature = "experimental-outbound-refill")]
+        #[tokio::test]
+        async fn test_refill_selects_known_peer_without_opening_network_connections() {
+            let mut config = build_test_config("", None);
+            config.network.dns_seed = true;
+            config.stratum.chain = Chain::Testnet5;
+            let mut node = build_test_node(config);
+            let peer = PeerId::random();
+            let address = "/ip4/1.2.3.4/tcp/46884".parse().unwrap();
+
+            node.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&peer, address);
+
+            let dial = node.next_outbound_dial().expect("vacant outbound slot");
+            assert_eq!(dial.get_peer_id(), Some(peer));
+            let mut isolated = Swarm::new(
+                DummyTransport::new().boxed(),
+                dummy::Behaviour,
+                PeerId::random(),
+                SwarmConfig::with_tokio_executor(),
+            );
+            isolated.dial(dial).unwrap();
+            assert_eq!(
+                isolated
+                    .network_info()
+                    .connection_counters()
+                    .num_pending_outgoing(),
+                1
+            );
+            let event = isolated.next().await.unwrap();
+            assert!(matches!(event, SwarmEvent::OutgoingConnectionError {
+                peer_id: Some(failed), error: DialError::Transport(_), ..
+            } if failed == peer));
+            assert_eq!(
+                node.swarm
+                    .network_info()
+                    .connection_counters()
+                    .num_pending(),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn test_refill_stays_disabled_in_manual_only_mode() {
+            let mut node = build_test_node(build_test_config("", None));
+            let peer = PeerId::random();
+            let address = "/ip4/1.2.3.4/tcp/46884".parse().unwrap();
+            node.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&peer, address);
+
+            assert!(node.next_outbound_dial().is_none());
+        }
     }
 
     #[tokio::test]
