@@ -30,11 +30,13 @@ const PING_INTERVAL_SECS: u64 = 30;
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "P2PoolBehaviourEvent")]
 pub struct P2PoolBehaviour {
+    /// Check limits first. A refused connection gets no ConnectionClosed
+    /// event to undo registration by request_response.
+    pub limits: connection_limits::Behaviour,
     pub kademlia: kad::Behaviour<MemoryStore>,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub request_response: RequestResponseBehaviour,
-    pub limits: connection_limits::Behaviour,
 }
 
 // Define the events that can be emitted by our behavior
@@ -92,6 +94,7 @@ impl P2PoolBehaviour {
         let ping_behaviour = ping::Behaviour::new(ping_config);
 
         let behaviour = P2PoolBehaviour {
+            limits,
             kademlia: kademlia_behaviour,
             identify: identify_behaviour,
             ping: ping_behaviour,
@@ -109,7 +112,6 @@ impl P2PoolBehaviour {
                 }),
                 libp2p::request_response::Config::default(),
             ),
-            limits,
         };
 
         Ok(behaviour)
