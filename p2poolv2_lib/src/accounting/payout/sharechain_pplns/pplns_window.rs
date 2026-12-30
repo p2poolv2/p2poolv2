@@ -16,6 +16,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
 use crate::shares::share_block::ShareHeader;
+use crate::store::writer::StoreError;
 use bitcoin::Address;
 use bitcoin::BlockHash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -269,6 +270,7 @@ enum WindowStopReason {
 }
 
 /// A cached uncle entry with only the fields needed for payout.
+#[derive(Clone)]
 struct UncleEntry {
     /// Internal key mapping the miner address in AddressKeys.
     internal_key: usize,
@@ -558,6 +560,7 @@ impl PplnsWindow {
 
     /// Convert collected candidate headers into ConfirmedEntry values
     /// by resolving their difficulty and uncle data from the store.
+    /// A missing uncle is a read failure so the caller can retry.
     fn build_entries_from_headers(
         &mut self,
         candidate_headers: &[(BlockHash, ShareHeader)],
@@ -570,21 +573,18 @@ impl PplnsWindow {
         let uncle_lookup_table =
             self.build_uncle_entry_lookup_table(chain_store_handle, &all_uncle_hashes)?;
 
-        let entries = candidate_headers
-            .iter()
-            .map(|(blockhash, header)| {
-                let difficulty = header.get_difficulty(self.network);
-                let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
-                self.build_confirmed_entry(
-                    *blockhash,
-                    0,
-                    header.miner_bitcoin_address.clone(),
-                    difficulty,
-                    uncle_entries,
-                )
-            })
-            .collect();
-
+        let mut entries = Vec::with_capacity(candidate_headers.len());
+        for (blockhash, header) in candidate_headers {
+            let difficulty = header.get_difficulty(self.network);
+            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table)?;
+            entries.push(self.build_confirmed_entry(
+                *blockhash,
+                0,
+                header.miner_bitcoin_address.clone(),
+                difficulty,
+                uncle_entries,
+            ));
+        }
         Ok(entries)
     }
 
@@ -863,6 +863,7 @@ impl PplnsWindow {
     /// Fetches headers from the chain store, resolves uncle data and builds
     /// confirmed entries. New entries are prepended (newest at front).
     /// Refuse gaps before they can move a payee into or out of the window.
+    /// Refuse an incomplete uncle batch before adding any entries.
     fn load_range(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -898,7 +899,7 @@ impl PplnsWindow {
         } in confirmed_headers.into_iter().rev()
         {
             let difficulty = header.get_difficulty(self.network);
-            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
+            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table)?;
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
@@ -973,7 +974,8 @@ impl PplnsWindow {
 
     /// Build uncle entries and return a hashmap of uncle block hash
     /// -> uncle entry.
-    /// The uncle headers are queried in a batch header query.
+    /// The store omits missing headers from a batch. Check the batch before
+    /// caching anything so a retry cannot duplicate a partly loaded range.
     fn build_uncle_entry_lookup_table(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -984,6 +986,14 @@ impl PplnsWindow {
         }
 
         let uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
+        if uncle_headers.len() != uncle_hashes.len() {
+            return Err(StoreError::NotFound(format!(
+                "PPLNS window needed {} uncle headers, got {}",
+                uncle_hashes.len(),
+                uncle_headers.len()
+            ))
+            .into());
+        }
         let mut uncle_lookup = HashMap::with_capacity(uncle_headers.len());
         for (blockhash, header) in uncle_headers {
             let difficulty = header.get_difficulty(self.network);
@@ -1011,23 +1021,19 @@ fn collect_unique_uncle_hashes(confirmed_headers: &[ConfirmedHeaderResult]) -> V
     all_uncle_hashes
 }
 
-/// Resolve uncle hashes into UncleEntry values using a pre-built lookup table.
+/// Resolve every referenced uncle so the payout includes its full weight.
 fn resolve_uncle_entries(
     uncle_hashes: &[BlockHash],
     uncle_lookup: &HashMap<BlockHash, UncleEntry>,
-) -> Vec<UncleEntry> {
+) -> Result<Vec<UncleEntry>, StoreError> {
     let mut entries = Vec::with_capacity(uncle_hashes.len());
     for uncle_hash in uncle_hashes {
-        if let Some(uncle_entry) = uncle_lookup.get(uncle_hash) {
-            entries.push(UncleEntry {
-                difficulty: uncle_entry.difficulty,
-                internal_key: uncle_entry.internal_key,
-            });
-        } else {
-            tracing::warn!("Uncle header not found for {uncle_hash}, skipping");
-        }
+        let uncle = uncle_lookup
+            .get(uncle_hash)
+            .ok_or_else(|| StoreError::NotFound(format!("PPLNS uncle header {uncle_hash}")))?;
+        entries.push(uncle.clone());
     }
-    entries
+    Ok(entries)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1683,6 +1689,79 @@ mod tests {
         });
         let result = window.get_distribution_from_start_hash(unknown_hash, &mock_store);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_missing_confirmed_uncle_leaves_the_batch_uncached_for_retry() {
+        let (mut headers, _) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let uncle = build_test_header(&headers[2].blockhash.to_string(), PUBKEY_4G, 2);
+        let uncle_hash = uncle.block_hash();
+        let uncle_miner = uncle.miner_bitcoin_address.clone();
+        let uncle_weight = uncle.get_difficulty(TEST_NETWORK) * UNCLE_SCALED_WEIGHT;
+        headers[0].header.uncles.push(uncle_hash);
+        let tip_hash = headers[0].header.block_hash();
+        headers[0].blockhash = tip_hash;
+
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_share_headers()
+            .times(1)
+            .return_once(|_| Ok(Vec::new()));
+        store
+            .expect_get_share_headers()
+            .times(1)
+            .return_once(move |_| Ok(vec![(uncle_hash, uncle)]));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let error = window.update(&store).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::NotFound(_))
+        ));
+        assert!(window.is_empty());
+        assert_eq!(window.cached_tip_blockhash, None);
+
+        assert!(window.update(&store).unwrap());
+        let distribution = window
+            .get_distribution_from_start_hash(tip_hash, &store)
+            .unwrap();
+        assert_eq!(distribution[&uncle_miner], uncle_weight);
+    }
+
+    #[test]
+    fn test_partial_candidate_uncle_batch_is_a_retryable_read_failure() {
+        let genesis_hash = BlockHash::all_zeros().to_string();
+        let parent = build_test_header(&genesis_hash, PUBKEY_G, 2);
+        let first = build_test_header(&genesis_hash, PUBKEY_2G, 2);
+        let second = build_test_header(&genesis_hash, PUBKEY_3G, 2);
+        let candidate = build_test_header_with_uncles(
+            &parent.block_hash().to_string(),
+            PUBKEY_4G,
+            2,
+            vec![first.block_hash(), second.block_hash()],
+        );
+        let candidate_hash = candidate.block_hash();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_share_header()
+            .return_once(move |_| Ok(candidate));
+        store
+            .expect_get_share_headers()
+            .return_once(move |_| Ok(vec![(first.block_hash(), first)]));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let confirmed = entry_from_header(&mut window, &parent, 0);
+        window.confirmed_entries.push_back(confirmed);
+
+        let result = window.get_distribution_from_start_hash(candidate_hash, &store);
+        assert!(matches!(result, Err(WindowError::ReadFailure(_))));
     }
 
     #[test]
