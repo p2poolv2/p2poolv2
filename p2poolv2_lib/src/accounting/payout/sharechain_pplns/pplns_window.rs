@@ -862,6 +862,7 @@ impl PplnsWindow {
     ///
     /// Fetches headers from the chain store, resolves uncle data and builds
     /// confirmed entries. New entries are prepended (newest at front).
+    /// Refuse gaps before they can move a payee into or out of the window.
     fn load_range(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -871,6 +872,15 @@ impl PplnsWindow {
         let confirmed_headers =
             chain_store_handle.get_confirmed_headers_in_range(from_height, to_height)?;
 
+        //* The confirmed index has one key per height. A batch header read
+        //* can omit missing rows, which would shift the maturity boundary.
+        let required = (u64::from(to_height) + 1).saturating_sub(u64::from(from_height));
+        if u64::try_from(confirmed_headers.len())? < required {
+            return Err(format!(
+                "Incomplete confirmed PPLNS history for heights {from_height}..={to_height}"
+            )
+            .into());
+        }
         if confirmed_headers.is_empty() {
             return Ok(());
         }
@@ -1196,6 +1206,40 @@ mod tests {
         // Reverse to newest-to-oldest
         headers.reverse();
         (headers, tip_hash)
+    }
+
+    #[test]
+    fn incomplete_confirmed_range_is_retryable_without_advancing_the_window() {
+        let (headers, tip_hash) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let mut incomplete = headers.clone();
+        let missing = incomplete.remove(1);
+
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(incomplete));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(headers));
+        store
+            .expect_get_share_headers()
+            .returning(|_| Ok(Vec::new()));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        assert!(window.update(&store).is_err());
+        assert!(window.is_empty());
+        assert!(window.update(&store).unwrap());
+        let distribution = window
+            .get_distribution_from_start_hash(tip_hash, &store)
+            .unwrap();
+        assert_eq!(distribution.len(), 3);
+        assert!(distribution.contains_key(&missing.header.miner_bitcoin_address));
     }
 
     #[test]
