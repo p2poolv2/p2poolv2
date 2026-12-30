@@ -478,9 +478,8 @@ impl BlockFetcher {
         }
     }
 
-    /// Check for timed-out in-flight requests and enqueue to pending
-    /// so that this is retried using a different peer. Dispatch is
-    /// called immediately after calling this in the event loop.
+    /// Requeue timed-out requests for the next dispatch. Preserve the
+    /// announcer if the request timed out at a fallback peer.
     async fn retry_timed_out_requests(&mut self) {
         if self.in_flight.is_empty() {
             return;
@@ -495,7 +494,7 @@ impl BlockFetcher {
                 old_request.peer_id
             );
             self.peer_selector.record_completion(old_request.peer_id);
-            self.requeue_for_retry(blockhash);
+            self.requeue_for_retry(blockhash, old_request.retry_source);
         }
     }
 
@@ -520,9 +519,9 @@ impl BlockFetcher {
             .collect()
     }
 
-    /// Re-add a block to the front of the pending queue for retry
-    /// with round-robin peer selection (no preferred peer).
-    fn requeue_for_retry(&mut self, blockhash: BlockHash) {
+    /// Retry at the front of the queue. Prefer the original source when
+    /// available and allow another fallback while that source is full.
+    fn requeue_for_retry(&mut self, blockhash: BlockHash, preferred_peer: Option<PeerId>) {
         let already_pending = self
             .pending
             .iter()
@@ -530,7 +529,7 @@ impl BlockFetcher {
         if !already_pending {
             self.pending.push_front(PendingBlock {
                 blockhash,
-                preferred_peer: None,
+                preferred_peer,
                 source_only: false,
             });
         }
@@ -580,6 +579,43 @@ mod tests {
         assert!(!fetcher.in_flight.contains_key(&last));
         assert!(!fetcher.queued.contains(&last));
         assert!(fetcher.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_timeout_keeps_the_announcer_for_a_later_miss() {
+        let (_sender, receiver) = create_block_fetcher_channel();
+        let (swarm, _requests) = mpsc::channel(MAX_IN_FLIGHT_PER_PEER + 3);
+        let mut fetcher = BlockFetcher::new(receiver, swarm);
+        let announcer = PeerId::random();
+        fetcher
+            .peer_selector
+            .update_peers(vec![PeerId::random(), PeerId::random()]);
+        let hashes = Vec::from_iter(
+            std::iter::repeat_with(random_blockhash).take(MAX_IN_FLIGHT_PER_PEER + 1),
+        );
+        let first = hashes[0];
+        let last = hashes[MAX_IN_FLIGHT_PER_PEER];
+        fetcher.handle_fetch_blocks(hashes, announcer, true).await;
+
+        //* Time out the overflow request while the announcer is still full.
+        let request = fetcher.in_flight.get_mut(&last).unwrap();
+        let original = request.peer_id;
+        assert_ne!(original, announcer);
+        request.requested_at -= REQUEST_TIMEOUT + Duration::from_secs(1);
+        fetcher.retry_timed_out_requests().await;
+        fetcher.dispatch_pending_requests().await;
+        let fallback = fetcher.in_flight[&last].peer_id;
+        assert_ne!(fallback, original);
+        assert_ne!(fallback, announcer);
+
+        //* The second peer has no copy. Free a slot at the original source.
+        fetcher.handle_block_not_delivered(last, fallback);
+        fetcher.handle_block_request_completed(first);
+        fetcher.dispatch_pending_requests().await;
+        assert_eq!(
+            fetcher.in_flight.get(&last).map(|request| request.peer_id),
+            Some(announcer)
+        );
     }
 
     #[tokio::test]
