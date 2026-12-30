@@ -393,6 +393,12 @@ mod tests {
     }
 
     #[test]
+    fn api_shares_accepts_detail_flags() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "shares", "-s", "-m"]).unwrap();
+        assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
     fn dot_accepts_db_path_before_subcommand() {
         let cli = Cli::try_parse_from(["p2poolv2_cli", "--db-path", "/store", "shares", "--dot"])
             .unwrap();
