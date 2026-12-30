@@ -11,6 +11,7 @@ use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use p2poolv2_lib::accounting::payout::sharechain_pplns::pplns_window::{
     COINBASE_MATURITY, PAYOUT_DEPTH, PRUNE_DEPTH,
 };
+use p2poolv2_lib::config::Chain;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
 use serde_json::{Value, json};
 
@@ -115,13 +116,22 @@ pub(crate) fn server_features(chain_store_handle: &ChainStoreHandle) -> Result<V
         "hash_function": "sha256",
         "pruning": null,
         "p2pool": {
-            "network": chain_store_handle.network().to_string(),
+            "network": network_name(chain_store_handle.chain()),
             "payout_depth": PAYOUT_DEPTH,
             "coinbase_maturity": COINBASE_MATURITY,
             "prune_depth": PRUNE_DEPTH,
             "scripthash_history_page_size": HISTORY_PAGE_SIZE,
         },
     }))
+}
+
+/// The network name reported to wallets. rust-bitcoin has no testnet5, so
+/// that name comes from the chain.
+fn network_name(chain: Chain) -> String {
+    match chain {
+        Chain::Testnet5 => chain.to_string(),
+        _ => chain.bitcoin_network().to_string(),
+    }
 }
 
 fn software_version() -> String {
@@ -286,6 +296,30 @@ mod tests {
                 "scripthash_history_page_size": HISTORY_PAGE_SIZE,
             })
         );
+    }
+
+    /// Testnet5 uses the testnet4 rust-bitcoin network, so the name must
+    /// come from the chain.
+    #[tokio::test]
+    async fn features_on_testnet5_name_testnet5() {
+        let (signet_handle, _store_dir) = setup_test_chain_store_handle(true).await;
+        build_confirmed_test_chain(&signet_handle, 1).await;
+        let chain_store_handle =
+            ChainStoreHandle::new(signet_handle.store_handle().clone(), Chain::Testnet5);
+
+        let features = dispatch(&chain_store_handle, "server.features", &json!([])).unwrap();
+
+        assert_eq!(features["p2pool"]["network"], json!("testnet5"));
+    }
+
+    #[test]
+    fn network_name_on_testnet4_is_testnet4() {
+        assert_eq!(network_name(Chain::Testnet4), "testnet4");
+    }
+
+    #[test]
+    fn network_name_on_mainnet_is_bitcoin() {
+        assert_eq!(network_name(Chain::Main), "bitcoin");
     }
 
     #[tokio::test]
