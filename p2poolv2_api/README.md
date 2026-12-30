@@ -216,8 +216,12 @@ Returns the list of currently connected peers.
 ### GET /pplns_shares
 
 Returns stored PPLNS (Pay Per Last N Shares) records with optional time
-filtering. Only Hydrapool mode writes these records. In P2Poolv2 mode,
-use [GET /shares](#get-shares) for confirmed share history.
+filtering. To save new records, build the node with
+`--features p2poolv2_lib/hydrapool-pplns-accounting` and run it in
+Hydrapool mode. Without this feature, Hydrapool can accept shares while
+this endpoint stays empty.
+
+In P2Poolv2 mode, use [GET /shares](#get-shares) for confirmed share history.
 
 **Query parameters:**
 
@@ -332,7 +336,7 @@ Available CLI commands:
 | `candidates`    | `/candidates`     | List candidate shares in a height range         |
 | `share`         | `/share`          | Look up a share by hash or height               |
 | `pplns-shares`  | `/pplns_shares`   | Get Hydrapool accounting shares                 |
-| `peers-info`    | `/peers`          | Show connected peers                            |
+| `peers info`    | `/peers`          | Show connected peers                            |
 | `gen-auth`      | (local)           | Generate API auth credentials                   |
 
 Example usage:
