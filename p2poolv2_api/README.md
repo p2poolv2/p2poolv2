@@ -39,7 +39,7 @@ token suitable for the config file.
 - [GET /found_blocks](#get-found_blocks) -- Bitcoin blocks found by the pool
 - [GET /share_headers](#get-share_headers) -- Raw share headers by height range
 - [GET /peers](#get-peers) -- Connected peers
-- [GET /pplns_shares](#get-pplns_shares) -- PPLNS accounting data
+- [GET /pplns_shares](#get-pplns_shares) -- Hydrapool accounting shares
 - [WebSocket /ws](#websocket-ws) -- Real-time event subscriptions
 
 ### GET /dashboard
@@ -77,7 +77,13 @@ Returns information about the current share chain state.
 
 ### GET /shares
 
-Returns confirmed shares and their uncles blockhashes for a height range.
+Returns confirmed shares and their uncles for a height range.
+
+In P2Poolv2 mode, a share can appear here before it matures or after it
+leaves the [payout window](../docs/architecture/payout-distribution.md#rules).
+Use `miner_bitcoin_address` to identify the Bitcoin payee. When present,
+`coinbase_output` in [GET /metrics](#get-metrics) shows the latest job's
+proposed nonzero payouts in satoshis.
 
 **Query parameters:**
 
@@ -94,10 +100,10 @@ Returns confirmed shares and their uncles blockhashes for a height range.
 | `to_height`   | `number` | End of the returned range    |
 | `shares`      | `array`  | List of share objects        |
 
-Each share object contains: `blockhash`, `prev_blockhash`, `height`,
-`miner_address`, `timestamp`, `bits`, and an `uncles` array of uncle
-objects (each with `blockhash`, `prev_blockhash`, `miner_address`,
-`timestamp`, `height`).
+Each share includes `blockhash`, `prev_blockhash`, `height`,
+`miner_bitcoin_address`, `miner_address`, `timestamp`, `bits`, and an
+`uncles` array. Each uncle includes `blockhash`, `prev_blockhash`,
+`miner_bitcoin_address`, `miner_address`, `timestamp`, and `height`.
 
 ### GET /candidates
 
@@ -209,8 +215,9 @@ Returns the list of currently connected peers.
 
 ### GET /pplns_shares
 
-Returns PPLNS (Pay Per Last N Shares) accounting data with optional
-time filtering.
+Returns stored PPLNS (Pay Per Last N Shares) records with optional time
+filtering. Only Hydrapool mode writes these records. In P2Poolv2 mode,
+use [GET /shares](#get-shares) for confirmed share history.
 
 **Query parameters:**
 
@@ -324,7 +331,7 @@ Available CLI commands:
 | `shares`        | `/share_headers`  | Dump share headers (optionally with transactions)|
 | `candidates`    | `/candidates`     | List candidate shares in a height range         |
 | `share`         | `/share`          | Look up a share by hash or height               |
-| `pplns-shares`  | `/pplns_shares`   | Get PPLNS accounting shares                     |
+| `pplns-shares`  | `/pplns_shares`   | Get Hydrapool accounting shares                 |
 | `peers-info`    | `/peers`          | Show connected peers                            |
 | `gen-auth`      | (local)           | Generate API auth credentials                   |
 
