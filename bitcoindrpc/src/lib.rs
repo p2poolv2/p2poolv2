@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{debug, error, warn};
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -433,11 +433,21 @@ impl BitcoindRpcClient {
         }
     }
 
+    /// Bound one attempt even if the connection stays open without a reply.
+    async fn submit_block_once(&self, params: &[Value]) -> Result<Value, BitcoindRpcError> {
+        const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+        timeout(ATTEMPT_TIMEOUT, self.request("submitblock", params))
+            .await
+            .map_err(|_| BitcoindRpcError::TransportError {
+                message: "Timed out waiting for submitblock".to_string(),
+            })?
+    }
+
     /// Submit a block and return Ok when bitcoind accepts it or already
     /// holds it as valid.
     ///
-    /// Retry transient failures twice with a short backoff. A rejection
-    /// from bitcoind is final.
+    /// Retry transient failures twice with a short backoff. Allow ten
+    /// seconds per attempt. A rejection from bitcoind is final.
     ///
     /// Ok carries None when bitcoind returns null, or Some with the string
     /// bitcoind returned for "duplicate", "inconclusive" or
@@ -455,7 +465,7 @@ impl BitcoindRpcClient {
         let params = [Value::String(block_hex)];
 
         // Make the RPC request - submitblock returns null on success, or error string on failure
-        let mut result = self.request("submitblock", &params).await;
+        let mut result = self.submit_block_once(&params).await;
         let mut delays_ms = [50, 150].into_iter();
         while let Err(error) = &result
             && error.can_retry_submission()
@@ -463,7 +473,7 @@ impl BitcoindRpcClient {
         {
             warn!(delay_ms, "Retrying submitblock");
             sleep(Duration::from_millis(delay_ms)).await;
-            result = self.request("submitblock", &params).await;
+            result = self.submit_block_once(&params).await;
         }
 
         match result? {
@@ -495,6 +505,7 @@ mod tests {
     use bitcoin::{CompactTarget, Network};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::time::{advance, pause, resume};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
@@ -950,6 +961,40 @@ mod tests {
         let block = genesis_block(Network::Regtest);
         let error = client.submit_block(&block).await.unwrap_err();
         assert_eq!(error.to_string(), "RPC error -22: Block decode failed");
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_retries_when_the_first_reply_never_arrives() {
+        let server = MockServer::start().await;
+        let first = Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let stall = async {
+            first.wait_until_satisfied().await;
+            pause();
+            advance(Duration::from_secs(11)).await;
+            resume();
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(client.submit_block(&block), stall)
+        })
+        .await
+        .expect("submission must not wait indefinitely for the first reply");
+        assert_eq!(result.unwrap().as_deref(), Some("duplicate"));
     }
 
     #[tokio::test]
