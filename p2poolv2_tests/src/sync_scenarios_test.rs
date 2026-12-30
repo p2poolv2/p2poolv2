@@ -125,8 +125,10 @@ async fn test_partition_heal_with_both_sides_extended_converges() {
     let b_tip = node_b.mine_shares(5).await;
 
     //* The partition heals.
+    //* Only A dials. An ephemeral port avoids reusing the previous run's
+    //* TCP connection to B while it is still in TIME_WAIT.
     let node_a_joined_config = common::default_test_config()
-        .with_listen_address("/ip4/127.0.0.1/tcp/6979".to_string())
+        .with_listen_address("/ip4/127.0.0.1/tcp/0".to_string())
         .with_max_requests_per_second(100)
         .with_api_port(3079)
         .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/6978".to_string()]);
