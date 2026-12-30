@@ -4683,7 +4683,9 @@ mod tests {
     #[tokio::test]
     async fn test_startup_revalidation_continues_after_a_full_window() {
         let last = TestShareBlockBuilder::new().nonce(1).build();
-        let next = TestShareBlockBuilder::new().nonce(2).build().block_hash();
+        let next = TestShareBlockBuilder::new().nonce(2).build();
+        let next_hash = next.block_hash();
+        let remaining = TestShareBlockBuilder::new().nonce(3).build().block_hash();
         let mut window: Vec<_> = (0..REVALIDATION_WINDOW - 1)
             .map(|height| BlockHash::hash(&height.to_le_bytes()))
             .collect();
@@ -4698,7 +4700,11 @@ mod tests {
         chain
             .expect_get_candidate_blocks_needing_validation()
             .times(1)
-            .return_once(move |_, _| Ok(vec![next]));
+            .return_once(move |_, _| Ok(vec![next_hash, remaining]));
+        chain
+            .expect_get_candidate_blocks_needing_validation()
+            .times(1)
+            .return_once(move |_, _| Ok(vec![remaining]));
         chain.expect_get_block_metadata().returning(|_| {
             Ok(parent_metadata(
                 Status::HeaderValid,
@@ -4710,17 +4716,17 @@ mod tests {
             .returning(|| Ok(None));
         chain
             .expect_mark_block_valid()
-            .times(1)
+            .times(2)
             .returning(|_| Ok(()));
         chain
             .expect_promote_block()
-            .times(1)
+            .times(2)
             .returning(|_| Ok(None));
 
         let (validation_tx, mut validation_rx) = create_validation_channel();
         let mut worker = OrganiseWorker::new(
             create_organise_channel().1,
-            validation_tx,
+            validation_tx.clone(),
             chain,
             create_monitoring_event_channel(),
             create_test_notify_channel().0,
@@ -4736,13 +4742,25 @@ mod tests {
             .recv_many(&mut queued, REVALIDATION_WINDOW)
             .await;
 
+        let _all_but_one_slot = validation_tx
+            .try_reserve_many(validation_tx.max_capacity() - 1)
+            .unwrap();
         worker
             .validate_mark_promote(last, REVALIDATION_WINDOW as u32 - 1, true)
             .await
             .unwrap();
         assert!(matches!(
             validation_rx.try_recv(),
-            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == next
+            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == next_hash
+        ));
+
+        worker
+            .validate_mark_promote(next, REVALIDATION_WINDOW as u32, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == remaining
         ));
         assert!(validation_rx.is_empty());
     }
