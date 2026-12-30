@@ -36,6 +36,7 @@ use bitcoin::BlockHash;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
@@ -146,6 +147,30 @@ struct BufferedBlock {
     content_validated: bool,
 }
 
+/// Count dropped arrivals per worker. The same stored block can be retried
+/// many times while the buffer is full.
+#[derive(Default)]
+struct PendingDrops {
+    last_report: Option<Instant>,
+    unreported: u64,
+}
+
+impl PendingDrops {
+    /// Report the first drop immediately and subsequent totals at most once
+    /// per minute. Count the arrival that triggers each report.
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.unreported = self.unreported.saturating_add(1);
+        if self
+            .last_report
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(std::mem::take(&mut self.unreported))
+    }
+}
+
 /// Fatal error from the organise worker.
 ///
 /// Returned when the worker encounters an unrecoverable failure,
@@ -188,6 +213,7 @@ pub struct OrganiseWorker {
     /// The mining base miners were last sent new work for; see
     /// `notify_if_mining_base_moved`.
     last_notified_mining_base: Option<BlockHash>,
+    pending_drops: PendingDrops,
     /// Blocks deferred because their parent is not yet validated, keyed by the
     /// parent's expected height. Multiple blocks may share the same parent
     /// height during forks or rapid sync. Drained when the parent becomes
@@ -261,6 +287,7 @@ impl OrganiseWorker {
             monitoring_event_sender,
             notify_tx,
             pplns_window,
+            pending_drops: PendingDrops::default(),
             share_validator,
             metrics,
             candidate_changed,
@@ -280,6 +307,7 @@ impl OrganiseWorker {
     /// After that it handles organise channel events and candidate changed
     /// signals as they come (`next_wakeup`).
     ///
+    /// Report remaining buffer drops on clean shutdown.
     /// Returns `Ok(())` on clean shutdown (channel closed).
     /// Returns `Err(OrganiseError)` on fatal failure (store writer dead).
     pub async fn run(mut self) -> Result<(), OrganiseError> {
@@ -314,6 +342,12 @@ impl OrganiseWorker {
                 }
             }
             self.notify_if_mining_base_moved().await;
+        }
+        if self.pending_drops.unreported > 0 {
+            warn!(
+                dropped_since_last_report = self.pending_drops.unreported,
+                "Additional pending block drops before shutdown"
+            );
         }
         info!("Organise worker stopped - channel closed");
         Ok(())
@@ -920,6 +954,7 @@ impl OrganiseWorker {
     ///
     /// Drops the block with an error log if the buffer is at capacity.
     /// The capacity check counts total blocks across all heights.
+    /// Aggregate repeated drops so a stalled chain cannot flood the error log.
     fn buffer_block(
         &mut self,
         parent_height: u32,
@@ -936,9 +971,12 @@ impl OrganiseWorker {
 
         let total_blocks: usize = self.pending_blocks.values().map(|v| v.len()).sum();
         if total_blocks >= PENDING_BLOCKS_CAPACITY {
-            error!(
-                "Pending block buffer full ({PENDING_BLOCKS_CAPACITY}), dropping block {block_hash}"
-            );
+            if let Some(dropped_since_last_report) = self.pending_drops.record(Instant::now()) {
+                error!(
+                    dropped_since_last_report,
+                    "Pending block buffer full ({PENDING_BLOCKS_CAPACITY}), dropping block {block_hash}"
+                );
+            }
             return;
         }
         debug!(
@@ -1099,6 +1137,58 @@ mod tests {
     use crate::stratum::work::notify::{NotifyCmd, NotifyReceiver};
     use crate::test_utils::TestShareBlockBuilder;
     use std::collections::HashMap;
+
+    #[test]
+    fn pending_drops_report_first_then_count_until_the_next_minute() {
+        let mut drops = PendingDrops::default();
+        let start = Instant::now();
+        assert_eq!(drops.record(start), Some(1));
+        assert_eq!(drops.record(start), None);
+        assert_eq!(drops.record(start + Duration::from_secs(59)), None);
+        assert_eq!(drops.record(start + Duration::from_secs(60)), Some(3));
+        assert_eq!(drops.record(start + Duration::from_secs(61)), None);
+        assert_eq!(drops.record(start + Duration::from_secs(120)), Some(2));
+        assert_eq!(drops.unreported, 0);
+    }
+
+    #[test]
+    fn pending_drops_saturate_instead_of_wrapping() {
+        let start = Instant::now();
+        let mut drops = PendingDrops {
+            last_report: Some(start),
+            unreported: u64::MAX,
+        };
+        assert_eq!(
+            drops.record(start + Duration::from_secs(60)),
+            Some(u64::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_drops_ignore_duplicates_and_keep_the_buffer_intact() {
+        let mut worker =
+            worker_with_parent_metadata(Err(StoreError::NotFound("missing".to_string())), false);
+        let buffered = TestShareBlockBuilder::new().nonce(1).build();
+        let entries = Vec::from_iter(
+            std::iter::repeat_with(|| BufferedBlock {
+                block_hash: buffered.block_hash(),
+                share_block: buffered.clone(),
+                content_validated: true,
+            })
+            .take(PENDING_BLOCKS_CAPACITY),
+        );
+        worker.pending_blocks.insert(5, entries);
+        worker.buffer_block(5, buffered, true);
+        assert!(worker.pending_drops.last_report.is_none());
+
+        let dropped = TestShareBlockBuilder::new().nonce(2).build();
+        worker.buffer_block(6, dropped.clone(), true);
+        assert!(worker.pending_drops.last_report.is_some());
+        worker.buffer_block(6, dropped, true);
+        assert_eq!(worker.pending_drops.unreported, 1);
+        assert_eq!(worker.pending_blocks.len(), 1);
+        assert_eq!(worker.pending_blocks[&5].len(), PENDING_BLOCKS_CAPACITY);
+    }
 
     /// Create a notify channel for tests, returning the sender and receiver.
     fn create_test_notify_channel() -> (NotifySender, NotifyReceiver) {
