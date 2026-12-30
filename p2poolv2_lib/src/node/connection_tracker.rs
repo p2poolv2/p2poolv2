@@ -43,6 +43,8 @@ pub struct PeerInfo {
     pub ip: Option<IpAddr>,
     pub connected_at: Instant,
     pub direction: ConnectionDirection,
+    /// Live outbound links, independent of the first connection's direction.
+    outbound_connections: Vec<ConnectionId>,
     latest_round_trip_time: Option<Duration>,
     smoothed_round_trip_time: Option<Duration>,
 }
@@ -222,6 +224,7 @@ impl ConnectionTracker {
             ip,
             connected_at: Instant::now(),
             direction,
+            outbound_connections: Vec::new(),
             latest_round_trip_time: None,
             smoothed_round_trip_time: None,
         };
@@ -232,14 +235,33 @@ impl ConnectionTracker {
         ConnectionAction::Accept(peer_info)
     }
 
+    /// Remember an accepted outbound link even when the first link was inbound.
+    pub(crate) fn record_outbound_connection(
+        &mut self,
+        peer_id: &PeerId,
+        connection_id: ConnectionId,
+    ) {
+        if let Some(peer) = self.connected_peers.get_mut(peer_id) {
+            peer.outbound_connections.push(connection_id);
+        }
+    }
+
     /// Record a closed connection. `remaining_connections` is libp2p's count of
     /// connections still open to the peer; the peer is forgotten only when it
     /// reaches zero, so closing one of several connections does not make a
     /// still-connected peer look disconnected (which made the reconnector dial
     /// it again on every close).
-    pub(crate) fn handle_closed(&mut self, peer_id: &PeerId, remaining_connections: u32) {
+    pub(crate) fn handle_closed(
+        &mut self,
+        peer_id: &PeerId,
+        connection_id: ConnectionId,
+        remaining_connections: u32,
+    ) {
         if remaining_connections == 0 {
             self.connected_peers.remove(peer_id);
+        } else if let Some(peer) = self.connected_peers.get_mut(peer_id) {
+            peer.outbound_connections
+                .retain(|connection| *connection != connection_id);
         }
     }
 
@@ -290,6 +312,14 @@ impl ConnectionTracker {
     /// Number of peers with at least one open connection.
     pub(crate) fn connected_peer_count(&self) -> u64 {
         self.connected_peers.len() as u64
+    }
+
+    /// Distinct peers with at least one open outbound connection.
+    pub(crate) fn outbound_peer_count(&self) -> u64 {
+        self.connected_peers
+            .values()
+            .filter(|peer| !peer.outbound_connections.is_empty())
+            .count() as u64
     }
 
     /// Connections accepted since start.
@@ -406,7 +436,7 @@ mod tests {
 
         tracker.handle_established(peer_id, &endpoint);
         assert_eq!(tracker.connected_peer_count(), 1);
-        tracker.handle_closed(&peer_id, 0);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 0);
 
         assert!(tracker.dial_peer_ids.is_empty());
     }
@@ -477,7 +507,7 @@ mod tests {
         assert_eq!(tracker.connected_peers.len(), 1);
         assert_eq!(tracker.connected_dial_addresses().len(), 1);
 
-        tracker.handle_closed(&peer_id, 0);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 0);
         assert_eq!(tracker.connected_peers.len(), 0);
         assert_eq!(tracker.connected_dial_addresses().len(), 0);
     }
@@ -494,7 +524,7 @@ mod tests {
         tracker.handle_established(peer_id, &endpoint);
         tracker.handle_established(peer_id, &endpoint);
 
-        tracker.handle_closed(&peer_id, 1);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 1);
 
         assert_eq!(tracker.connected_peers.len(), 1);
         assert_eq!(
@@ -515,7 +545,7 @@ mod tests {
 
         // Learn the dial address's peer from an earlier outbound connection.
         tracker.handle_established(peer_id, &dial_endpoint);
-        tracker.handle_closed(&peer_id, 0);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 0);
         assert!(tracker.connected_dial_addresses().is_empty());
 
         // The peer now connects to us instead.
@@ -542,7 +572,7 @@ mod tests {
         assert_eq!(tracker.connected_peers.len(), 2);
         assert_eq!(tracker.connected_dial_addresses().len(), 1);
 
-        tracker.handle_closed(&inbound_peer, 0);
+        tracker.handle_closed(&inbound_peer, ConnectionId::new_unchecked(1), 0);
         assert_eq!(tracker.connected_peers.len(), 1);
         assert_eq!(
             tracker.connected_dial_addresses().len(),
@@ -639,7 +669,7 @@ mod tests {
             "same address should not be added twice"
         );
 
-        tracker.handle_closed(&peer_b, 0);
+        tracker.handle_closed(&peer_b, ConnectionId::new_unchecked(2), 0);
         assert!(tracker.connected_dial_addresses().is_empty());
     }
 
@@ -654,6 +684,33 @@ mod tests {
             tracker.record_ping_failure(connection),
             PING_FAILURE_THRESHOLD
         );
+    }
+
+    #[test]
+    fn test_outbound_peers_count_each_peer_once_across_parallel_links() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let first = ConnectionId::new_unchecked(1);
+        let second = ConnectionId::new_unchecked(2);
+        let inbound = ConnectionId::new_unchecked(3);
+        let other = ConnectionId::new_unchecked(4);
+
+        tracker.handle_established(peer, &make_dialer_endpoint("/ip4/192.0.2.1/tcp/46884"));
+        tracker.record_outbound_connection(&peer, first);
+        tracker.record_outbound_connection(&peer, second);
+        tracker.handle_established(
+            other_peer,
+            &make_dialer_endpoint("/ip4/192.0.2.2/tcp/46884"),
+        );
+        tracker.record_outbound_connection(&other_peer, other);
+        assert_eq!(tracker.outbound_peer_count(), 2);
+
+        tracker.handle_closed(&peer, inbound, 2);
+        tracker.handle_closed(&peer, second, 1);
+        assert_eq!(tracker.outbound_peer_count(), 2);
+        tracker.handle_closed(&peer, first, 0);
+        assert_eq!(tracker.outbound_peer_count(), 1);
     }
 
     #[test]
@@ -771,7 +828,7 @@ mod tests {
         tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
         tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
 
-        tracker.handle_closed(&peer_id, 0);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 0);
         tracker.handle_established(peer_id, &make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884"));
 
         let peer_infos = tracker.get_peer_infos();
@@ -788,7 +845,7 @@ mod tests {
         tracker.record_round_trip_time(&peer_id, Duration::from_millis(32));
         let peer_infos = tracker.get_peer_infos();
 
-        tracker.handle_closed(&peer_id, 1);
+        tracker.handle_closed(&peer_id, ConnectionId::new_unchecked(1), 1);
 
         let remaining_peer_infos = tracker.get_peer_infos();
         assert_eq!(remaining_peer_infos.len(), 1);

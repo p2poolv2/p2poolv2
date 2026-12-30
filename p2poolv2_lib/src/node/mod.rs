@@ -403,6 +403,7 @@ impl Node {
     pub(crate) fn p2p_health(&self) -> P2pHealth {
         P2pHealth {
             connected_peers: self.connection_tracker.connected_peer_count(),
+            outbound_peers: self.connection_tracker.outbound_peer_count(),
             connections_total: self.connection_tracker.connections_total(),
             ping_failures_total: self.connection_tracker.ping_failures_total(),
             connections_closed_unresponsive_total: self
@@ -512,14 +513,18 @@ impl Node {
                     // A further connection to an already connected peer needs
                     // none of the per-peer setup: re-running add_peer would
                     // replace the peer's request service and drop its queue.
-                    ConnectionAction::Accept(ref peer_info) if num_established.get() > 1 => {
-                        info!(
-                            "{:?} connection {} to already connected peer {} ({} open)",
-                            peer_info.direction, connection_id, peer_id, num_established
-                        );
-                        return Ok(());
-                    }
                     ConnectionAction::Accept(ref peer_info) => {
+                        if endpoint.is_dialer() {
+                            self.connection_tracker
+                                .record_outbound_connection(&peer_id, connection_id);
+                        }
+                        if num_established.get() > 1 {
+                            info!(
+                                "{:?} connection {} to already connected peer {} ({} open)",
+                                peer_info.direction, connection_id, peer_id, num_established
+                            );
+                            return Ok(());
+                        }
                         match build_handshake_message(&self.chain_store_handle) {
                             Ok(handshake_message) => {
                                 self.swarm.send_request(&peer_id, handshake_message);
@@ -556,7 +561,7 @@ impl Node {
             } => {
                 self.connection_tracker.clear_ping_failures(connection_id);
                 self.connection_tracker
-                    .handle_closed(&peer_id, num_established);
+                    .handle_closed(&peer_id, connection_id, num_established);
                 let close_cause = connection_close_cause(cause.as_ref());
                 if num_established > 0 {
                     info!(
@@ -1473,6 +1478,39 @@ mod tests {
             num_established: remaining,
             cause: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_outbound_peer_gauge_tracks_outbound_link_of_an_inbound_peer() {
+        let mut node = build_test_node(build_test_config("", None));
+        let peer_id = PeerId::random();
+        let inbound = ConnectedPoint::Listener {
+            local_addr: "/memory/1".parse().unwrap(),
+            send_back_addr: "/memory/2".parse().unwrap(),
+        };
+        node.connection_tracker
+            .handle_established(peer_id, &inbound);
+        assert_eq!(node.p2p_health().outbound_peers, 0);
+
+        node.handle_swarm_event(SwarmEvent::ConnectionEstablished {
+            peer_id,
+            connection_id: ConnectionId::new_unchecked(2),
+            endpoint: ConnectedPoint::Dialer {
+                address: "/ip4/1.2.3.4/tcp/46884".parse().unwrap(),
+                role_override: Endpoint::Dialer,
+                port_use: PortUse::New,
+            },
+            num_established: 2_u32.try_into().unwrap(),
+            concurrent_dial_errors: None,
+            established_in: Duration::ZERO,
+        })
+        .unwrap();
+        assert_eq!(node.p2p_health().outbound_peers, 1);
+
+        node.handle_swarm_event(connection_closed(peer_id, 2, 1))
+            .unwrap();
+        assert_eq!(node.p2p_health().outbound_peers, 0);
+        assert_eq!(node.p2p_health().connected_peers, 1);
     }
 
     /// Closing one of two connections to a peer must keep its request service:
