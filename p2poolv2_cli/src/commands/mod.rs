@@ -193,6 +193,12 @@ pub enum PeersCommands {
 /// does not see a global --db-path given before the subcommand.
 fn validate(cli: &Cli) -> Result<(), &'static str> {
     match &cli.command {
+        Some(Commands::Shares {
+            share_block_transactions: true,
+            ..
+        }) if cli.db_path.is_some() => {
+            Err("--share-block-transactions cannot be used with --db-path")
+        }
         Some(
             Commands::Shares { dot: true, .. }
             | Commands::Candidates { dot: true, .. }
@@ -396,6 +402,16 @@ mod tests {
     fn api_shares_accepts_detail_flags() {
         let cli = Cli::try_parse_from(["p2poolv2_cli", "shares", "-s", "-m"]).unwrap();
         assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn offline_shares_rejects_transactions() {
+        let cli =
+            Cli::try_parse_from(["p2poolv2_cli", "--db-path", "/store", "shares", "-s"]).unwrap();
+        assert_eq!(
+            validate(&cli),
+            Err("--share-block-transactions cannot be used with --db-path")
+        );
     }
 
     #[test]
