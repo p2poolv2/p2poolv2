@@ -254,6 +254,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
 
     if let Err(error) = preflight::wait_for_bitcoin_node_ready(
         &config.bitcoinrpc,
+        config.stratum.chain,
         Duration::from_secs(300),
         exit_sender.subscribe(),
     )
