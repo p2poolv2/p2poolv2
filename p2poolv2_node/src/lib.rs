@@ -232,7 +232,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     });
 
     let store_handle = StoreHandle::new(store.clone(), write_tx);
-    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network());
+    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.chain);
 
     if let Err(e) = chain_store_handle
         .init_for_mode(genesis.clone(), config.stratum.mode)

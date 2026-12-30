@@ -51,7 +51,7 @@ async fn test_three_nodes_connectivity() {
     let store_writer1 = StoreWriter::new(store1.clone(), write_rx1);
     tokio::task::spawn_blocking(move || store_writer1.run());
     let store_handle1 = StoreHandle::new(store1, write_tx1);
-    let chain_store_handle1 = ChainStoreHandle::new(store_handle1, config1.stratum.network());
+    let chain_store_handle1 = ChainStoreHandle::new(store_handle1, config1.stratum.chain);
     chain_store_handle1
         .init_or_setup_genesis(
             ShareBlock::build_genesis_for_network(config1.stratum.chain).unwrap(),
@@ -66,7 +66,7 @@ async fn test_three_nodes_connectivity() {
     let store_writer2 = StoreWriter::new(store2.clone(), write_rx2);
     tokio::task::spawn_blocking(move || store_writer2.run());
     let store_handle2 = StoreHandle::new(store2, write_tx2);
-    let chain_store_handle2 = ChainStoreHandle::new(store_handle2, config2.stratum.network());
+    let chain_store_handle2 = ChainStoreHandle::new(store_handle2, config2.stratum.chain);
     chain_store_handle2
         .init_or_setup_genesis(
             ShareBlock::build_genesis_for_network(config2.stratum.chain).unwrap(),
@@ -81,7 +81,7 @@ async fn test_three_nodes_connectivity() {
     let store_writer3 = StoreWriter::new(store3.clone(), write_rx3);
     tokio::task::spawn_blocking(move || store_writer3.run());
     let store_handle3 = StoreHandle::new(store3, write_tx3);
-    let chain_store_handle3 = ChainStoreHandle::new(store_handle3, config3.stratum.network());
+    let chain_store_handle3 = ChainStoreHandle::new(store_handle3, config3.stratum.chain);
     chain_store_handle3
         .init_or_setup_genesis(
             ShareBlock::build_genesis_for_network(config3.stratum.chain).unwrap(),
@@ -243,7 +243,7 @@ async fn test_three_nodes_share_sync() {
     let store_writer1 = StoreWriter::new(store1.clone(), write_rx1);
     tokio::task::spawn_blocking(move || store_writer1.run());
     let store_handle1 = StoreHandle::new(store1, write_tx1);
-    let chain_store_handle1 = ChainStoreHandle::new(store_handle1, config1.stratum.network());
+    let chain_store_handle1 = ChainStoreHandle::new(store_handle1, config1.stratum.chain);
 
     // Load genesis from fixture and seed into store 1
     let genesis = fixture_blocks[0].clone();
@@ -286,7 +286,7 @@ async fn test_three_nodes_share_sync() {
     let store_writer2 = StoreWriter::new(store2.clone(), write_rx2);
     tokio::task::spawn_blocking(move || store_writer2.run());
     let store_handle2 = StoreHandle::new(store2, write_tx2);
-    let chain_store_handle2 = ChainStoreHandle::new(store_handle2, config2.stratum.network());
+    let chain_store_handle2 = ChainStoreHandle::new(store_handle2, config2.stratum.chain);
     chain_store_handle2
         .init_or_setup_genesis(genesis.clone())
         .await
@@ -299,7 +299,7 @@ async fn test_three_nodes_share_sync() {
     let store_writer3 = StoreWriter::new(store3.clone(), write_rx3);
     tokio::task::spawn_blocking(move || store_writer3.run());
     let store_handle3 = StoreHandle::new(store3, write_tx3);
-    let chain_store_handle3 = ChainStoreHandle::new(store_handle3, config3.stratum.network());
+    let chain_store_handle3 = ChainStoreHandle::new(store_handle3, config3.stratum.chain);
     chain_store_handle3
         .init_or_setup_genesis(genesis.clone())
         .await
@@ -491,10 +491,8 @@ async fn test_share_sync_across_a_hop_by_header_sync() {
     let (write_tx1, write_rx1) = write_channel();
     let store_writer1 = StoreWriter::new(store1.clone(), write_rx1);
     tokio::task::spawn_blocking(move || store_writer1.run());
-    let chain_store_handle1 = ChainStoreHandle::new(
-        StoreHandle::new(store1, write_tx1),
-        config1.stratum.network(),
-    );
+    let chain_store_handle1 =
+        ChainStoreHandle::new(StoreHandle::new(store1, write_tx1), config1.stratum.chain);
     let genesis = fixture_blocks[0].clone();
     chain_store_handle1
         .init_or_setup_genesis(genesis.clone())
@@ -526,10 +524,8 @@ async fn test_share_sync_across_a_hop_by_header_sync() {
     let (write_tx2, write_rx2) = write_channel();
     let store_writer2 = StoreWriter::new(store2.clone(), write_rx2);
     tokio::task::spawn_blocking(move || store_writer2.run());
-    let chain_store_handle2 = ChainStoreHandle::new(
-        StoreHandle::new(store2, write_tx2),
-        config2.stratum.network(),
-    );
+    let chain_store_handle2 =
+        ChainStoreHandle::new(StoreHandle::new(store2, write_tx2), config2.stratum.chain);
     chain_store_handle2
         .init_or_setup_genesis(genesis.clone())
         .await
@@ -539,10 +535,8 @@ async fn test_share_sync_across_a_hop_by_header_sync() {
     let (write_tx3, write_rx3) = write_channel();
     let store_writer3 = StoreWriter::new(store3.clone(), write_rx3);
     tokio::task::spawn_blocking(move || store_writer3.run());
-    let chain_store_handle3 = ChainStoreHandle::new(
-        StoreHandle::new(store3, write_tx3),
-        config3.stratum.network(),
-    );
+    let chain_store_handle3 =
+        ChainStoreHandle::new(StoreHandle::new(store3, write_tx3), config3.stratum.chain);
     chain_store_handle3
         .init_or_setup_genesis(genesis.clone())
         .await
@@ -659,7 +653,7 @@ async fn test_node_handle_new_returns_error_for_invalid_listen_address() {
     let store_writer = StoreWriter::new(store.clone(), write_rx);
     task::spawn_blocking(move || store_writer.run());
     let store_handle = StoreHandle::new(store, write_tx);
-    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network());
+    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.chain);
     chain_store_handle
         .init_or_setup_genesis(ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap())
         .await
