@@ -114,6 +114,11 @@ impl PeerReconnector {
         !self.peers.is_empty()
     }
 
+    /// Parsed, unique addresses from dial_peers.
+    pub(crate) fn configured_addresses(&self) -> impl Iterator<Item = &Multiaddr> {
+        self.peers.iter().map(|peer| &peer.address)
+    }
+
     /// Returns addresses that are ready for a reconnect attempt and are not
     /// currently connected. Each returned address has its next attempt scheduled
     /// so it will not be returned again until the backoff expires. The caller

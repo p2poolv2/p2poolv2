@@ -356,8 +356,9 @@ impl Node {
             chain_store_handle,
             request_response_handler,
             monitoring_event_sender,
+            connection_tracker: ConnectionTracker::new(blocked_ips)
+                .with_dial_peers(peer_reconnector.configured_addresses()),
             peer_reconnector,
-            connection_tracker: ConnectionTracker::new(blocked_ips),
             external_address_confirmed,
             listen_port,
             has_bootstrapped_kad: false,
