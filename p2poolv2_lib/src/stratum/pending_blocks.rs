@@ -4,12 +4,15 @@
 
 //! Recovery copies for locally found Bitcoin blocks, independent of share accounting.
 
+mod replay;
+
 use super::message_handlers::submit::{BlockSubmission, submit_block};
 use super::server::StratumContext;
 use crate::store::Store;
 use bitcoin::Block;
 use bitcoin::consensus::serialize;
 use bitcoindrpc::BitcoindRpcClient;
+pub(super) use replay::resume;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
