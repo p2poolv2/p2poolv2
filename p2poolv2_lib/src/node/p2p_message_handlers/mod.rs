@@ -25,7 +25,7 @@ use receivers::getheaders::handle_getheaders;
 use receivers::handshake::handle_handshake;
 use receivers::inventory::handle_inventory;
 use receivers::request_missing_blocks::request_headers_for_missing_blocks;
-use receivers::share_blocks::handle_share_block;
+use receivers::share_blocks::{BlockArrivalError, handle_share_block};
 use receivers::share_headers::handle_share_headers;
 use std::error::Error;
 use std::sync::Arc;
@@ -153,8 +153,9 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
 ///
 /// Unlike handle_request, this is called directly without the Tower service
 /// layers (rate limiting, inactivity tracking). Responses are solicited by
-/// us and libp2p only delivers them for matching outstanding requests, so
-/// peer-protection middleware is unnecessary.
+/// us and libp2p only delivers them for matching outstanding requests.
+/// Disconnect a responding peer if its block fails a consensus check
+/// on arrival. Local errors and deferred checks do not fault the sender.
 ///
 /// The swarm_tx channel is provided so that individual response handlers can
 /// send follow-up messages (e.g. GetShareBlocks after receiving ShareHeaders)
@@ -187,20 +188,30 @@ pub async fn handle_response<C: Send + Sync>(
             error!("Error handling received share headers: {}", e);
             e
         }),
-        Message::ShareBlock(share_block) => handle_share_block(
-            share_block,
-            peer,
-            &chain_store_handle,
-            validation_tx,
-            &block_receiver_handle,
-            &block_fetcher_handle,
-            share_validator.as_ref(),
-        )
-        .await
-        .map_err(|e| {
-            error!("Failed to add share from response: {}", e);
-            format!("Failed to add share from response: {e}").into()
-        }),
+        Message::ShareBlock(share_block) => {
+            let Err(block_error) = handle_share_block(
+                share_block,
+                peer,
+                &chain_store_handle,
+                validation_tx,
+                &block_receiver_handle,
+                &block_fetcher_handle,
+                share_validator.as_ref(),
+            )
+            .await
+            else {
+                return Ok(());
+            };
+            if block_error
+                .downcast_ref::<BlockArrivalError>()
+                .is_some_and(BlockArrivalError::is_consensus_failure)
+                && let Err(send_error) = swarm_tx.send(SwarmSend::Disconnect(peer)).await
+            {
+                error!("Failed to disconnect peer {peer}: {send_error}");
+            }
+            error!("Failed to add share from response: {block_error}");
+            Err(format!("Failed to add share from response: {block_error}").into())
+        }
         Message::NotFound(get_data) => {
             debug!("Received not found response from peer: {}", peer);
             match get_data {
@@ -243,7 +254,7 @@ mod tests {
     #[mockall_double::double]
     use crate::shares::chain::chain_store_handle::ChainStoreHandle;
     use crate::shares::share_block::Txids;
-    use crate::shares::validation::MockDefaultShareValidator;
+    use crate::shares::validation::{MockDefaultShareValidator, ValidationError};
     use crate::test_utils::setup_header_chain_validation_mocks;
     use crate::test_utils::share_header_batch_with_empty_branches;
     use crate::test_utils::{
@@ -252,6 +263,7 @@ mod tests {
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoin::hashes::Hash as _;
     use bitcoin::{BlockHash, CompactTarget};
+    use libp2p::PeerId;
     use mockall::predicate::*;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -904,6 +916,63 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn block_response_disconnects_the_sender_on_consensus_failure() {
+        let peer = PeerId::random();
+        let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<()>>(1);
+        let (fetcher, validation, receiver) = test_handles();
+        let mut store = ChainStoreHandle::default();
+        store.expect_share_block_exists().return_const(false);
+        let mut validator = MockDefaultShareValidator::default();
+        validator
+            .expect_validate_header_on_arrival()
+            .returning(|_| Err(ValidationError::consensus("invalid header")));
+
+        let result = handle_response(
+            peer,
+            Message::ShareBlock(valid_share_block_from_fixture()),
+            store,
+            swarm_tx,
+            fetcher,
+            validation,
+            create_candidate_changed_signal(),
+            receiver,
+            Arc::new(validator),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(matches!(swarm_rx.try_recv(), Ok(SwarmSend::Disconnect(sender)) if sender == peer));
+    }
+
+    #[tokio::test]
+    async fn block_response_keeps_the_sender_on_recoverable_failure() {
+        let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<()>>(1);
+        let (fetcher, validation, receiver) = test_handles();
+        let mut store = ChainStoreHandle::default();
+        store.expect_share_block_exists().return_const(false);
+        let mut validator = MockDefaultShareValidator::default();
+        validator
+            .expect_validate_header_on_arrival()
+            .returning(|_| Err(ValidationError::recoverable("future timestamp")));
+
+        let result = handle_response(
+            PeerId::random(),
+            Message::ShareBlock(valid_share_block_from_fixture()),
+            store,
+            swarm_tx,
+            fetcher,
+            validation,
+            create_candidate_changed_signal(),
+            receiver,
+            Arc::new(validator),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(swarm_rx.try_recv().is_err());
     }
 
     #[tokio::test]
