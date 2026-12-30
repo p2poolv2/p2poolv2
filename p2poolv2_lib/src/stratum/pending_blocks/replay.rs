@@ -4,16 +4,19 @@
 
 //! Retry outstanding local Bitcoin submissions when Stratum starts.
 
-use super::{RETRY_SECONDS, directory, retry, submit_block, update};
+use super::{BlockSubmission, directory, retry_seconds, submit_block, update};
 use crate::store::Store;
 use bitcoin::consensus::deserialize;
 use bitcoin::{Block, Weight};
 use bitcoindrpc::BitcoindRpcClient;
+use futures::future::ready;
 use futures::{StreamExt, stream};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::sleep;
 use tracing::{error, info};
 
 /// Core adds the zero witness reserved value when receiving a stripped
@@ -86,18 +89,34 @@ fn pending(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-async fn replay(path: PathBuf, client: &BitcoindRpcClient) {
+/// Return the path only if Core needs another attempt. Drop the block
+/// before waiting so a large backlog does not keep every body in memory.
+async fn replay(path: PathBuf, client: &BitcoindRpcClient) -> Option<PathBuf> {
     let source = path.clone();
     let loaded = spawn_blocking(move || load(&source)).await;
     match loaded.map_err(io::Error::other).and_then(|result| result) {
         Ok(block) => {
             info!("Recovering Bitcoin block {}", block.block_hash());
             let outcome = submit_block(&block, client).await;
-            let verdict = retry(&block, client, outcome, RETRY_SECONDS).await;
-            update(path, verdict).await;
+            if outcome == BlockSubmission::Retry {
+                return Some(path);
+            }
+            update(path, outcome).await;
         }
         Err(error) => error!("Cannot recover {}: {error}", path.display()),
     }
+    None
+}
+
+/// Give every file a turn before retrying any of them. An earlier
+/// submission may depend on a parent later in the directory.
+async fn replay_round(paths: Vec<PathBuf>, client: &BitcoindRpcClient) -> Vec<PathBuf> {
+    stream::iter(paths)
+        .map(|path| replay(path, client))
+        .buffer_unordered(2)
+        .filter_map(ready)
+        .collect()
+        .await
 }
 
 /// Start recovery independently of share sync. Bound concurrent block
@@ -107,11 +126,15 @@ pub(in crate::stratum) async fn resume(store: &Store, client: BitcoindRpcClient)
     let location = directory(store);
     let listing = spawn_blocking(move || pending(&location?)).await;
     match listing.map_err(io::Error::other).and_then(|result| result) {
-        Ok(paths) if !paths.is_empty() => {
+        Ok(mut paths) if !paths.is_empty() => {
             workers.spawn(async move {
-                stream::iter(paths)
-                    .for_each_concurrent(2, |path| replay(path, &client))
-                    .await;
+                for delay in retry_seconds() {
+                    paths = replay_round(paths, &client).await;
+                    if paths.is_empty() {
+                        return;
+                    }
+                    sleep(Duration::from_secs(delay)).await;
+                }
             });
         }
         Ok(_) => {}
@@ -125,9 +148,64 @@ mod tests {
     use super::*;
     use crate::shares::witness_commitment::WitnessCommitment;
     use crate::stratum::pending_blocks::save;
+    use crate::test_utils::{genesis_for_tests, setup_test_chain_store_handle};
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{Amount, Network};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
+    use tokio::time::timeout;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn startup_tries_every_file_before_retrying_missing_parents() {
+        let (chain, _temp_dir) = setup_test_chain_store_handle(true).await;
+        chain
+            .init_or_setup_genesis(genesis_for_tests())
+            .await
+            .unwrap();
+        let store = chain.store_handle().store();
+        let location = directory(store).unwrap();
+        let mut block = genesis_block(Network::Regtest);
+        save(&location, &block).unwrap();
+        block.header.nonce += 1;
+        save(&location, &block).unwrap();
+        block.header.nonce += 1;
+        save(&location, &block).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "prev-blk-not-found", "error": null, "id": 1
+            })))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": null, "error": null, "id": 1
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let recovery = resume(store, client).await;
+        timeout(Duration::from_secs(10), recovery.join_all())
+            .await
+            .unwrap();
+        assert!(pending(&location).unwrap().is_empty());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        let first = requests[0].body_json::<Value>().unwrap();
+        let second = requests[1].body_json::<Value>().unwrap();
+        let third = requests[2].body_json::<Value>().unwrap();
+        assert_ne!(first["params"], second["params"]);
+        assert_ne!(first["params"], third["params"]);
+        assert_ne!(second["params"], third["params"]);
+    }
 
     #[test]
     fn only_complete_pending_files_are_recovered() {

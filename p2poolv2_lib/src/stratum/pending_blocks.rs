@@ -15,6 +15,7 @@ use bitcoindrpc::BitcoindRpcClient;
 pub(super) use replay::resume;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter::repeat;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,17 +64,19 @@ fn finish(path: &Path, outcome: BlockSubmission) -> io::Result<()> {
     }
 }
 
-/// A burst of fast retries may not outlast a Bitcoin node restart.
-/// Keep the slower attempts off the miner's request path.
-const RETRY_SECONDS: &[u64] = &[1, 2, 4, 8, 15, 30, 60];
+/// Keep trying once a minute if a Core restart outlasts the initial backoff.
+fn retry_seconds() -> impl Iterator<Item = u64> {
+    [1, 2, 4, 8, 15, 30].into_iter().chain(repeat(60))
+}
 
+/// Only transient failures and inconclusive replies need another attempt.
 async fn retry(
     block: &Block,
     client: &BitcoindRpcClient,
     mut outcome: BlockSubmission,
-    delays: &[u64],
+    delays: impl IntoIterator<Item = u64>,
 ) -> BlockSubmission {
-    for &delay in delays {
+    for delay in delays {
         if outcome != BlockSubmission::Retry {
             return outcome;
         }
@@ -83,7 +86,7 @@ async fn retry(
     outcome
 }
 
-/// Resolve the saved file after Core has replied or retries have ended.
+/// Resolve the saved file once the submission no longer needs a retry.
 async fn update(path: PathBuf, outcome: BlockSubmission) {
     if matches!(
         outcome,
@@ -125,7 +128,7 @@ pub(super) async fn submit(block: Block, context: &StratumContext) {
                 }
             }
         };
-        let (path, verdict) = tokio::join!(saved, retry(&block, &client, outcome, RETRY_SECONDS));
+        let (path, verdict) = tokio::join!(saved, retry(&block, &client, outcome, retry_seconds()));
         if let Some(path) = path {
             update(path, verdict).await;
         }
@@ -206,25 +209,40 @@ mod tests {
 
         let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
         let block = genesis_block(Network::Regtest);
-        let outcome = retry(&block, &client, BlockSubmission::Retry, &[0, 0]).await;
+        let outcome = retry(&block, &client, BlockSubmission::Retry, [0, 0]).await;
         assert_eq!(outcome, BlockSubmission::Accepted);
     }
 
+    #[test]
+    fn retry_delay_stays_at_one_minute_during_a_long_outage() {
+        let delays: Vec<_> = retry_seconds().take(9).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 15, 30, 60, 60, 60]);
+    }
+
     #[tokio::test]
-    async fn persistent_inconclusive_reply_exhausts_the_schedule() {
+    async fn core_recovers_after_the_initial_retry_schedule() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "result": "inconclusive", "error": null, "id": 1
             })))
-            .expect(2)
+            .up_to_n_times(8)
+            .expect(8)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": null, "error": null, "id": 1
+            })))
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
         let block = genesis_block(Network::Regtest);
-        let outcome = retry(&block, &client, BlockSubmission::Retry, &[0, 0]).await;
-        assert_eq!(outcome, BlockSubmission::Retry);
+        let delays = retry_seconds().take(10).map(|_| 0);
+        let outcome = retry(&block, &client, BlockSubmission::Retry, delays).await;
+        assert_eq!(outcome, BlockSubmission::Accepted);
     }
 
     #[test]
