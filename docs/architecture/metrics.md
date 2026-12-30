@@ -98,9 +98,13 @@ rate is a stuck miner.
 |---|---|---|
 | `coinbase_output{index,address}` | gauge | live read of latest job coinbase |
 | `coinbase_total` | gauge | live read of latest job template |
+| `stratum_coinbase_size_bytes` | gauge | latest job fragments and both extranonces |
 
-Emitted by `parse_coinbase::get_distribution()` at scrape time. Value is
-per-output satoshis of the current job's coinbase.
+Emitted by `parse_coinbase::get_distribution()` at scrape time. The
+payout values are in satoshis. Compare `stratum_coinbase_size_bytes`
+with the coinbase buffer available in the miner firmware. It counts
+the transaction the miner assembles, excluding the Stratum JSON and
+the witness reserved value Core adds on submission.
 
 **Grafana:** Pie chart, one slice per `address`. This is the intended
 payout distribution for the next block. Compare visually with
