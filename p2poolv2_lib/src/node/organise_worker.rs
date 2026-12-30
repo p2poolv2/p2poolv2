@@ -247,6 +247,13 @@ enum ParentState {
     Unknown,
 }
 
+/// An arrival may nudge a stranded parent. A drain can run at the same
+/// height after every event, including the event the nudge just produced.
+enum BlockOrigin {
+    Arrival,
+    Drain,
+}
+
 /// Outcome of processing one share block through organise.
 enum ProcessOutcome {
     /// The block became `BlockValid` or was promoted. Carries the block's own
@@ -499,6 +506,18 @@ impl OrganiseWorker {
         share_block: ShareBlock,
         content_validated: bool,
     ) -> Result<ProcessOutcome, OrganiseError> {
+        self.process_from(share_block, content_validated, BlockOrigin::Arrival)
+            .await
+    }
+
+    /// Recheck the parent on both paths. Only a new arrival can request
+    /// validation of a stored parent. A drain must not feed its own queue.
+    async fn process_from(
+        &mut self,
+        share_block: ShareBlock,
+        content_validated: bool,
+        origin: BlockOrigin,
+    ) -> Result<ProcessOutcome, OrganiseError> {
         let blockhash = share_block.block_hash();
         match self.parent_state(&share_block.header.prev_share_blockhash) {
             ParentState::Invalid => {
@@ -510,7 +529,9 @@ impl OrganiseWorker {
                 Ok(ProcessOutcome::Dropped)
             }
             ParentState::Stranded(parent_height) => {
-                self.redrive_stranded_parent(&share_block.header.prev_share_blockhash);
+                if matches!(origin, BlockOrigin::Arrival) {
+                    self.redrive_stranded_parent(&share_block.header.prev_share_blockhash);
+                }
                 self.buffer_block(parent_height, share_block, content_validated);
                 Ok(ProcessOutcome::Buffered)
             }
@@ -1015,7 +1036,11 @@ impl OrganiseWorker {
             let mut next_height = None;
             for buffered in blocks {
                 if let ProcessOutcome::Advanced(advanced_height) = self
-                    .process_share_block(buffered.share_block, buffered.content_validated)
+                    .process_from(
+                        buffered.share_block,
+                        buffered.content_validated,
+                        BlockOrigin::Drain,
+                    )
                     .await?
                 {
                     next_height = Some(advanced_height);
@@ -4567,6 +4592,13 @@ mod tests {
             .returning(|_| true);
         mock_chain_handle.expect_is_current().returning(|| false);
 
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(5)));
+        mock_chain_handle
+            .expect_organise_block()
+            .returning(|| Ok(None));
+
         let (_organise_tx, organise_rx) = create_organise_channel();
         let monitoring_tx = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
@@ -4599,6 +4631,13 @@ mod tests {
             }
         }
         assert_eq!(worker.pending_blocks.get(&5).map(Vec::len), Some(1));
+
+        worker.advance_confirmed_and_drain().await.unwrap();
+        assert_eq!(worker.pending_blocks.get(&5).map(Vec::len), Some(1));
+        assert!(
+            validation_rx.is_empty(),
+            "a drain without progress must not queue the parent again"
+        );
     }
 
     /// A block whose parent is HeaderValid but whose body has not arrived is
