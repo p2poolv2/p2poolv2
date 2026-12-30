@@ -143,6 +143,57 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    async fn temporary_rejection_when_core_lacks_the_parent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "prev-blk-not-found", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let block = genesis_block(Network::Regtest);
+        assert_eq!(submit_block(&block, &client).await, BlockSubmission::Retry);
+    }
+
+    #[tokio::test]
+    async fn temporary_rejection_when_cores_clock_is_behind() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "time-too-new", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let block = genesis_block(Network::Regtest);
+        assert_eq!(submit_block(&block, &client).await, BlockSubmission::Retry);
+    }
+
+    #[tokio::test]
+    async fn permanent_rejection_never_gets_a_background_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "high-hash", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let block = genesis_block(Network::Regtest);
+        assert_eq!(
+            submit_block(&block, &client).await,
+            BlockSubmission::Rejected
+        );
+    }
+
+    #[tokio::test]
     async fn retry_stops_when_core_recognises_the_block() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))

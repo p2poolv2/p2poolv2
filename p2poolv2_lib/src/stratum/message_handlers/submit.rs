@@ -285,6 +285,8 @@ pub enum BlockSubmission {
 
 /// Submit a Bitcoin block, distinguishing an acknowledgement from an
 /// inconclusive reply, a rejection, or a failure with no verdict.
+/// A missing parent or a clock behind the block can resolve without
+/// changing the block. Leave these for the slower background retries.
 pub async fn submit_block(
     block: &Block,
     bitcoindrpc_client: &BitcoindRpcClient,
@@ -307,6 +309,11 @@ pub async fn submit_block(
         Err(error) => {
             error!("Failed to submit block {hash}: {error}");
             match error {
+                BitcoindRpcError::BlockRejected(reason)
+                    if matches!(reason.as_str(), "time-too-new" | "prev-blk-not-found") =>
+                {
+                    BlockSubmission::Retry
+                }
                 BitcoindRpcError::BlockRejected(_) => BlockSubmission::Rejected,
                 _ if error.can_retry_submission() => BlockSubmission::Retry,
                 _ => BlockSubmission::Unresolved,
