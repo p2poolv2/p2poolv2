@@ -123,6 +123,7 @@ fn error_from_failed_response(status_code: u16, body: String) -> BitcoindRpcErro
 /// Error type for the BitcoindRpcClient
 #[derive(Debug)]
 pub enum BitcoindRpcError {
+    BlockRejected(String),
     TransportError { message: String },
     HttpError { status_code: u16, message: String },
     ParseError { message: String },
@@ -137,19 +138,19 @@ impl Error for BitcoindRpcError {
             BitcoindRpcError::HttpError { message, .. } => message,
             BitcoindRpcError::ParseError { message } => message,
             BitcoindRpcError::RpcError { message, .. } => message,
-            BitcoindRpcError::Other(msg) => msg,
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => msg,
         }
     }
 }
 impl BitcoindRpcError {
     /// An interrupted request may have reached Core. Sending the same
     /// block again is safe because Core can reply "duplicate".
-    fn can_retry_submission(&self) -> bool {
+    pub fn can_retry_submission(&self) -> bool {
         match self {
             Self::TransportError { .. } => true,
             Self::HttpError { status_code, .. } => matches!(status_code, 502..=504),
             Self::RpcError { code, .. } => *code == RPC_IN_WARMUP,
-            Self::ParseError { .. } | Self::Other(_) => false,
+            Self::BlockRejected(_) | Self::ParseError { .. } | Self::Other(_) => false,
         }
     }
 
@@ -185,7 +186,9 @@ impl fmt::Display for BitcoindRpcError {
             BitcoindRpcError::RpcError { code, message } => {
                 write!(f, "RPC error {code}: {message}")
             }
-            BitcoindRpcError::Other(msg) => write!(f, "{msg}"),
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -443,8 +446,7 @@ impl BitcoindRpcClient {
             })?
     }
 
-    /// Submit a block and return Ok when bitcoind accepts it or already
-    /// holds it as valid.
+    /// Submit a block and return the verdict, including inconclusive replies.
     ///
     /// Retry transient failures twice with a short backoff. Allow ten
     /// seconds per attempt. A rejection from bitcoind is final.
@@ -453,7 +455,7 @@ impl BitcoindRpcClient {
     /// bitcoind returned for "duplicate", "inconclusive" or
     /// "duplicate-inconclusive". Any other string, such as "high-hash" or
     /// "duplicate-invalid", is a rejection and is returned as
-    /// `BitcoindRpcError::Other` carrying that reason.
+    /// `BitcoindRpcError::BlockRejected` carrying that reason.
     pub async fn submit_block(
         &self,
         block: &bitcoin::Block,
@@ -479,7 +481,7 @@ impl BitcoindRpcClient {
         match result? {
             Value::Null => Ok(None),
             Value::String(reason) if is_accepted_submitblock_result(&reason) => Ok(Some(reason)),
-            Value::String(reason) => Err(BitcoindRpcError::Other(reason)),
+            Value::String(reason) => Err(BitcoindRpcError::BlockRejected(reason)),
             _ => Err(BitcoindRpcError::ParseError {
                 message: "Expected null or a string from submitblock".to_string(),
             }),
@@ -1031,6 +1033,7 @@ mod tests {
         let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
         let block = genesis_block(Network::Regtest);
         let error = client.submit_block(&block).await.unwrap_err();
+        assert!(matches!(error, BitcoindRpcError::BlockRejected(_)));
         assert_eq!(error.to_string(), "high-hash");
     }
 

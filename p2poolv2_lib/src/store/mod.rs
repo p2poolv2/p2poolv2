@@ -13,6 +13,7 @@ use rocksdb::{
     BlockBasedOptions, ColumnFamilyDescriptor, DB, DEFAULT_COLUMN_FAMILY_NAME,
     Options as RocksDbOptions,
 };
+use std::path::Path;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock};
 use tracing::debug;
@@ -136,6 +137,11 @@ fn unknown_column_families<'a>(
 /// We use column families to store different types of data, so that compactions are independent for each type.
 #[allow(dead_code)]
 impl Store {
+    /// Directory containing this store.
+    pub(crate) fn directory(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
     /// Build CF options with a 10-bit bloom filter for point-lookup CFs.
     /// Bloom filters eliminate disk reads for keys that don't exist,
     /// which speeds up existence checks and negative lookups during sync.
