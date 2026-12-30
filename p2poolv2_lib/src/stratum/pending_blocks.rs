@@ -9,11 +9,14 @@ use super::server::StratumContext;
 use crate::store::Store;
 use bitcoin::Block;
 use bitcoin::consensus::serialize;
+use bitcoindrpc::BitcoindRpcClient;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 use tracing::error;
 
 /// Scope files to the share genesis. Address formats alone do not
@@ -57,6 +60,44 @@ fn finish(path: &Path, outcome: BlockSubmission) -> io::Result<()> {
     }
 }
 
+/// A burst of fast retries may not outlast a Bitcoin node restart.
+/// Keep the slower attempts off the miner's request path.
+const RETRY_SECONDS: &[u64] = &[1, 2, 4, 8, 15, 30, 60];
+
+async fn retry(
+    block: &Block,
+    client: &BitcoindRpcClient,
+    mut outcome: BlockSubmission,
+    delays: &[u64],
+) -> BlockSubmission {
+    for &delay in delays {
+        if outcome != BlockSubmission::Retry {
+            return outcome;
+        }
+        sleep(Duration::from_secs(delay)).await;
+        outcome = submit_block(block, client).await;
+    }
+    outcome
+}
+
+/// Resolve the saved file after Core has replied or retries have ended.
+async fn update(path: PathBuf, outcome: BlockSubmission) {
+    if matches!(
+        outcome,
+        BlockSubmission::Retry | BlockSubmission::Unresolved
+    ) {
+        error!(
+            "No Bitcoin submission verdict, retaining {}",
+            path.display()
+        );
+        return;
+    }
+    let result = spawn_blocking(move || finish(&path, outcome)).await;
+    if let Err(error) = result.map_err(io::Error::other).and_then(|result| result) {
+        error!("Cannot update Bitcoin block recovery file: {error}");
+    }
+}
+
 /// Start saving on the blocking pool without waiting on disk before
 /// submitting the block or acknowledging the miner.
 pub(super) async fn submit(block: Block, context: &StratumContext) {
@@ -66,17 +107,24 @@ pub(super) async fn submit(block: Block, context: &StratumContext) {
     let saving = spawn_blocking(move || save(&directory(&store)?, &candidate));
     let outcome = submit_block(&block, &context.bitcoindrpc_client).await;
 
+    let client = context.bitcoindrpc_client.clone();
     tokio::spawn(async move {
-        let hash = block.block_hash();
-        match saving.await {
-            Ok(Ok(path)) => {
-                let result = spawn_blocking(move || finish(&path, outcome)).await;
-                if let Err(error) = result.map_err(io::Error::other).and_then(|result| result) {
-                    error!("Cannot update Bitcoin block recovery file for {hash}: {error}");
+        let saved = async {
+            match saving.await {
+                Ok(Ok(path)) => Some(path),
+                Ok(Err(error)) => {
+                    error!("Cannot save Bitcoin block {}: {error}", block.block_hash());
+                    None
+                }
+                Err(error) => {
+                    error!("Bitcoin block save task failed: {error}");
+                    None
                 }
             }
-            Ok(Err(error)) => error!("Cannot save Bitcoin block {hash}: {error}"),
-            Err(error) => error!("Bitcoin block save task failed for {hash}: {error}"),
+        };
+        let (path, verdict) = tokio::join!(saved, retry(&block, &client, outcome, RETRY_SECONDS));
+        if let Some(path) = path {
+            update(path, verdict).await;
         }
     });
 }
@@ -86,7 +134,44 @@ mod tests {
     use super::*;
     use bitcoin::Network;
     use bitcoin::blockdata::constants::genesis_block;
+    use serde_json::json;
     use tempfile::tempdir;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn retry_stops_when_core_recognises_the_block() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "duplicate", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let outcome = retry(&block, &client, BlockSubmission::Retry, &[0, 0]).await;
+        assert_eq!(outcome, BlockSubmission::Accepted);
+    }
+
+    #[tokio::test]
+    async fn persistent_inconclusive_reply_exhausts_the_schedule() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "inconclusive", "error": null, "id": 1
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let outcome = retry(&block, &client, BlockSubmission::Retry, &[0, 0]).await;
+        assert_eq!(outcome, BlockSubmission::Retry);
+    }
 
     #[test]
     fn failed_submission_keeps_exact_bytes_until_acknowledged() {
