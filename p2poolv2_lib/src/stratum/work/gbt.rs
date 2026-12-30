@@ -8,7 +8,13 @@ use crate::stratum::work::notify::{NotifyCmd, NotifySender};
 use bitcoin::hashes::{Hash, sha256d};
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient, BitcoindRpcError};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 use tracing::{debug, error, instrument};
+
+/// Allow slow block assembly to span several polls, but bound the whole
+/// lookup, including retries, if bitcoind never finishes responding.
+const TEMPLATE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 const GBT_NO_TRANSACTIONS_FIXTURE: &str =
@@ -75,13 +81,20 @@ fn compute_merkle_branches(input_txids: Vec<sha256d::Hash>) -> Vec<sha256d::Hash
 ///
 /// Keeps bitcoind's error as is, so the caller can tell rejected request
 /// parameters apart from a passing failure. A template that does not parse is
-/// returned as `BitcoindRpcError::ParseError`.
+/// returned as `BitcoindRpcError::ParseError`. If the RPC times out, the
+/// fetcher can retry on the next poll or ZMQ notification.
 #[instrument(level = "debug", skip(bitcoind))]
 async fn get_block_template(
     bitcoind: &BitcoindRpcClient,
     network: bitcoin::Network,
 ) -> Result<BlockTemplate, BitcoindRpcError> {
-    let blocktemplate_json = bitcoind.getblocktemplate(network).await?;
+    let blocktemplate_json = timeout(TEMPLATE_RPC_TIMEOUT, bitcoind.getblocktemplate(network))
+        .await
+        .map_err(|_| {
+            BitcoindRpcError::Other(format!(
+                "Timed out waiting for getblocktemplate after {TEMPLATE_RPC_TIMEOUT:?}"
+            ))
+        })??;
     serde_json::from_str::<BlockTemplate>(blocktemplate_json.as_str()).map_err(|error| {
         BitcoindRpcError::ParseError {
             message: format!("Failed to parse block template: {error}"),
@@ -137,6 +150,8 @@ async fn fetch_and_send_template(
 ///
 /// Listen to zmqpubhashblock from bitcoind.
 /// Otherwise, poll for new block templates every poll_interval seconds.
+/// Wait at most one poll interval for the startup difficulty log so
+/// a stalled lookup cannot prevent the first template request.
 ///
 /// Runs until the ZMQ channel closes, then returns Ok. Returns an error when
 /// the bitcoind client cannot be built, or when bitcoind requires a rule
@@ -163,13 +178,15 @@ pub async fn start_gbt(
         }
     };
 
+    let poll_interval = Duration::from_secs(poll_interval);
+
     // Print network difficulty at startup
-    if let Ok(difficulty) = bitcoind.get_difficulty().await {
+    if let Ok(Ok(difficulty)) = timeout(poll_interval, bitcoind.get_difficulty()).await {
         debug!("Bitcoin network difficulty: {}", difficulty);
     }
 
     // first tick will happen instantly
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
+    let mut interval = tokio::time::interval(poll_interval);
     // avoid spamming if it is taking longer than [poll_internal]
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -411,8 +428,72 @@ mod gbt_server_tests {
     use super::*;
     use bitcoindrpc::test_utils::{mock_method, setup_mock_bitcoin_rpc};
     use tokio::sync::mpsc;
+    use tokio::time::{advance, pause, resume};
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, ResponseTemplate};
+
+    #[tokio::test]
+    async fn test_start_gbt_recovers_from_stalled_difficulty_and_template_requests() {
+        let (mock_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        let stalled = ResponseTemplate::new(200).set_delay(Duration::from_secs(300));
+        let difficulty_request = serde_json::json!({"method": "getdifficulty"});
+        let template_request = serde_json::json!({"method": "getblocktemplate"});
+        let difficulty = Mock::given(body_partial_json(difficulty_request))
+            .respond_with(stalled.clone())
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
+        let first_template = Mock::given(body_partial_json(&template_request))
+            .respond_with(stalled)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
+        let template: serde_json::Value =
+            serde_json::from_str(GBT_NO_TRANSACTIONS_FIXTURE).unwrap();
+        Mock::given(body_partial_json(template_request))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": template, "error": null, "id": 2
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let (zmq_trigger_tx, zmq_trigger_rx) = mpsc::channel(1);
+        let (template_tx, mut template_rx) = mpsc::channel(1);
+        let poll_seconds = 10;
+        let worker = tokio::spawn(start_gbt(
+            bitcoinrpc_config,
+            template_tx,
+            poll_seconds,
+            bitcoin::Network::Signet,
+            zmq_trigger_rx,
+        ));
+
+        let wait = Duration::from_secs(2);
+        timeout(wait, difficulty.wait_until_satisfied())
+            .await
+            .unwrap();
+        pause();
+        advance(Duration::from_secs(poll_seconds + 1)).await;
+        resume();
+        timeout(wait, first_template.wait_until_satisfied())
+            .await
+            .expect("a stalled difficulty request must not prevent the first poll");
+
+        pause();
+        advance(TEMPLATE_RPC_TIMEOUT + Duration::from_secs(1)).await;
+        resume();
+        let command = timeout(wait, template_rx.recv())
+            .await
+            .expect("a stalled template request must not prevent the next poll")
+            .unwrap();
+        let NotifyCmd::SendToAll { template } = command else {
+            panic!("Expected SendToAll");
+        };
+        assert_eq!(template.height, 108);
+        drop(zmq_trigger_tx);
+        worker.await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn test_start_gbt_trigger_from_timeout() {
