@@ -35,6 +35,7 @@ struct AddressHistory {
     first_connected: Instant,
     last_connected: Instant,
     last_disconnected: Option<(Instant, DisconnectReason)>,
+    last_invalid_block_disconnect: Option<Instant>,
 }
 
 /// Live entries are bounded by the swarm's established connection limits.
@@ -65,21 +66,40 @@ impl<const MAX_DISCONNECTED: usize> PeerAddressBook<MAX_DISCONNECTED> {
             first_connected: now,
             last_connected: now,
             last_disconnected: None,
+            last_invalid_block_disconnect: None,
         });
         if history.open_connections == 0
             && let Some((closed, reason)) = history.last_disconnected
         {
             self.disconnected.remove(&(closed, address));
+            let invalid_block_disconnect_secs_ago = history
+                .last_invalid_block_disconnect
+                .map(|time| now.duration_since(time).as_secs());
             debug!(
                 first_seen_secs_ago = now.duration_since(history.first_connected).as_secs(),
                 last_connected_secs_ago = now.duration_since(history.last_connected).as_secs(),
                 disconnected_secs_ago = now.duration_since(closed).as_secs(),
                 last_disconnect = %reason,
+                ?invalid_block_disconnect_secs_ago,
                 "Reconnected to a previously seen address"
             );
         }
         history.open_connections += 1;
         history.last_connected = now;
+    }
+
+    /// Remember the decision separately from the last transport close.
+    /// A delayed response for a closed link must never implicate its replacement.
+    pub(super) fn record_invalid_block_disconnect(
+        &mut self,
+        connection: ConnectionId,
+        now: Instant,
+    ) {
+        if let Some(address) = self.connections.get(&connection)
+            && let Some(history) = self.addresses.get_mut(address)
+        {
+            history.last_invalid_block_disconnect = Some(now);
+        }
     }
 
     /// Only the final accepted connection going away takes an address offline.
@@ -150,6 +170,59 @@ mod tests {
             book.addresses[&address].last_disconnected,
             Some((later, reason))
         );
+    }
+
+    #[test]
+    fn invalid_block_decision_survives_a_sibling_close_and_spares_other_addresses() {
+        let mut book = PeerAddressBook::<2>::default();
+        let address = "192.0.2.1".parse().unwrap();
+        let other = "2001:db8::1".parse().unwrap();
+        let sender = ConnectionId::new_unchecked(1);
+        let sibling = ConnectionId::new_unchecked(2);
+        let independent = ConnectionId::new_unchecked(3);
+        let start = Instant::now();
+        book.connected(sender, Some(address), start);
+        book.connected(sibling, Some(address), start);
+        book.connected(independent, Some(other), start);
+
+        book.record_invalid_block_disconnect(sender, start);
+        book.closed(sender, DisconnectReason::Active, start);
+        assert_eq!(book.addresses[&address].open_connections, 1);
+        assert!(book.addresses[&address].last_disconnected.is_none());
+        assert!(
+            book.addresses[&other]
+                .last_invalid_block_disconnect
+                .is_none()
+        );
+
+        let later = start + Duration::from_secs(2);
+        book.closed(sibling, DisconnectReason::KeepAliveTimeout, later);
+        let history = &book.addresses[&address];
+        assert_eq!(history.last_invalid_block_disconnect, Some(start));
+        assert_eq!(
+            history.last_disconnected,
+            Some((later, DisconnectReason::KeepAliveTimeout))
+        );
+    }
+
+    #[test]
+    fn late_decision_cannot_mark_a_replacement_connection() {
+        let mut book = PeerAddressBook::<1>::default();
+        let address = "192.0.2.1".parse().unwrap();
+        let old = ConnectionId::new_unchecked(1);
+        let replacement = ConnectionId::new_unchecked(2);
+        let start = Instant::now();
+        book.connected(old, Some(address), start);
+        book.closed(old, DisconnectReason::Active, start);
+        book.connected(replacement, Some(address), start);
+
+        book.record_invalid_block_disconnect(old, start + Duration::from_secs(1));
+        assert!(
+            book.addresses[&address]
+                .last_invalid_block_disconnect
+                .is_none()
+        );
+        assert_eq!(book.connections.get(&replacement), Some(&address));
     }
 
     #[test]

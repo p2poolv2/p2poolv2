@@ -231,6 +231,15 @@ mod tests {
     };
     use mockall::predicate::*;
 
+    #[test]
+    fn unavailable_local_data_never_faults_a_block_sender() {
+        let store_error = BlockArrivalError("header", ValidationError::store_access("read failed"));
+        let unavailable =
+            BlockArrivalError("header", ValidationError::unresolvable("history pruned"));
+        assert!(!store_error.is_consensus_failure());
+        assert!(!unavailable.is_consensus_failure());
+    }
+
     /// Create test validation, block receiver, and block fetcher handles.
     fn test_handles() -> (
         ValidationSender,
