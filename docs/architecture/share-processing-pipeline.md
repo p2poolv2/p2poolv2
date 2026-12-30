@@ -334,7 +334,9 @@ witness root bound, it follows from the header. See
     at or below the tip, and a shorter fork with more work lies wholly below
     it. The fork point walk (`find_fork_point_height`) starts from the
     candidate block at the lower of the two tips, so it ends at once when the
-    candidate chain extends the confirmed tip.
+    candidate chain extends the confirmed tip. After the last block in a
+    full window becomes valid, the worker queues the next window. A quiet
+    node can finish recovering without a new block from a peer.
   - The `organise_block` pass confirms BlockValid candidates left behind by a
     restart between `mark_block_valid` and `promote_block`: validation and
     organise both skip BlockValid blocks, so no later event would retry them.

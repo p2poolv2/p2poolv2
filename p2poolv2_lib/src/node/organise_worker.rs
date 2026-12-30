@@ -67,8 +67,8 @@ const PENDING_BLOCKS_CAPACITY: usize = 2 * ORGANISE_CHANNEL_CAPACITY;
 /// emits at once.
 ///
 /// Kept below `PENDING_BLOCKS_CAPACITY` so the seed alone cannot overflow the
-/// pending buffer; the inline re-drive (`redrive_stranded_parent`) carries any
-/// blocks beyond the window as promotion advances.
+/// pending buffer. Each full window triggers the next one when its last
+/// block becomes valid.
 const REVALIDATION_WINDOW: usize = 512;
 
 /// Events for the organise worker.
@@ -193,6 +193,9 @@ pub struct OrganiseWorker {
     /// height during forks or rapid sync. Drained when the parent becomes
     /// BlockValid or confirmed.
     pending_blocks: BTreeMap<u32, Vec<BufferedBlock>>,
+    /// The last block queued when startup validation hit a limit. Once
+    /// this block is valid, all its ancestors have passed the parent gate.
+    revalidate_after: Option<BlockHash>,
 }
 
 /// Validation state of a block's parent, deciding how the block is handled.
@@ -266,6 +269,7 @@ impl OrganiseWorker {
             candidate_changed,
             last_notified_mining_base: None,
             pending_blocks: BTreeMap::new(),
+            revalidate_after: None,
         }
     }
 
@@ -491,7 +495,7 @@ impl OrganiseWorker {
         }
     }
 
-    /// At startup, re-drive validation of the stranded run on the candidate
+    /// Re-drive one window of stranded blocks on the candidate
     /// chain where it leaves the confirmed chain -- blocks whose bodies are
     /// stored but which were left `HeaderValid` when their validation events
     /// were lost on restart.
@@ -500,8 +504,8 @@ impl OrganiseWorker {
     /// descendant arrives on top of a stranded block; on a fresh restart nothing
     /// has arrived yet, so this seeds the cascade. Best-effort via `try_send`
     /// and bounded by `REVALIDATION_WINDOW` so it cannot itself overflow the
-    /// pending buffer; validating the seeded run promotes it and the inline path
-    /// carries any blocks beyond the window as the confirmed tip climbs.
+    /// pending buffer. When the last block in a full window validates,
+    /// queue the next window even if no new peer block arrives.
     ///
     /// The scan starts above the candidate chain's fork point with the
     /// confirmed chain (`revalidation_start_height`), not at confirmed tip + 1:
@@ -513,7 +517,7 @@ impl OrganiseWorker {
     /// it must not be mistaken for an empty chain, which would run a full-history
     /// recovery scan and continue past a real store fault. An empty chain scans
     /// from the first height.
-    fn seed_revalidation(&self) -> Result<(), OrganiseError> {
+    fn seed_revalidation(&mut self) -> Result<(), OrganiseError> {
         let from_height = self
             .revalidation_start_height()
             .map_err(|error| OrganiseError {
@@ -526,12 +530,15 @@ impl OrganiseWorker {
                 message: format!("Failed to scan for stranded blocks at startup: {error}"),
             })?;
         if stranded.is_empty() {
+            self.revalidate_after = None;
             return Ok(());
         }
         info!(
             "Re-driving validation of {} stranded block(s) from candidate height {from_height} at startup",
             stranded.len()
         );
+        let full_window = stranded.len() == REVALIDATION_WINDOW;
+        let mut last_queued = None;
         for blockhash in stranded {
             if let Err(send_error) = self
                 .validation_tx
@@ -540,9 +547,12 @@ impl OrganiseWorker {
                 // A full or closed channel ends the seed but is not fatal: the
                 // inline re-drive picks up the remainder as descendants arrive.
                 debug!("Stopping startup re-validation seed at {blockhash}: {send_error}");
+                self.revalidate_after = last_queued;
                 return Ok(());
             }
+            last_queued = Some(blockhash);
         }
+        self.revalidate_after = if full_window { last_queued } else { None };
         Ok(())
     }
 
@@ -648,7 +658,8 @@ impl OrganiseWorker {
     /// promotion gate -- which requires BlockValid down to the prune
     /// depth -- can confirm them. Returns `Advanced(height)` when the
     /// block becomes BlockValid or is promoted, so its dependents can
-    /// be drained.
+    /// be drained. Marking the last block of a startup window valid
+    /// also schedules another window, even before a fork can promote.
     async fn validate_mark_promote(
         &mut self,
         share_block: ShareBlock,
@@ -771,6 +782,10 @@ impl OrganiseWorker {
                 self.buffer_block(parent_height, share_block, content_validated);
             }
             return Ok(ProcessOutcome::NotAdvanced);
+        }
+
+        if self.revalidate_after == Some(blockhash) {
+            self.seed_revalidation()?;
         }
 
         // Read before promoting: promote_block returns the new confirmed tip,
@@ -1098,6 +1113,7 @@ mod tests {
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership};
     use crate::stratum::work::notify::{NotifyCmd, NotifyReceiver};
     use crate::test_utils::TestShareBlockBuilder;
+    use bitcoin::hashes::Hash;
     use std::collections::HashMap;
 
     /// Create a notify channel for tests, returning the sender and receiver.
@@ -4661,6 +4677,74 @@ mod tests {
             validation_rx.try_recv().is_err(),
             "seed must emit exactly the stranded run"
         );
+    }
+
+    /// A quiet node must resume the next window without a new block from a peer.
+    #[tokio::test]
+    async fn test_startup_revalidation_continues_after_a_full_window() {
+        let last = TestShareBlockBuilder::new().nonce(1).build();
+        let next = TestShareBlockBuilder::new().nonce(2).build().block_hash();
+        let mut window: Vec<_> = (0..REVALIDATION_WINDOW - 1)
+            .map(|height| BlockHash::hash(&height.to_le_bytes()))
+            .collect();
+        window.push(last.block_hash());
+
+        let mut chain = MockChainStoreHandle::new();
+        chain.expect_get_tip_height().returning(|| Ok(None));
+        chain
+            .expect_get_candidate_blocks_needing_validation()
+            .times(1)
+            .return_once(move |_, _| Ok(window));
+        chain
+            .expect_get_candidate_blocks_needing_validation()
+            .times(1)
+            .return_once(move |_, _| Ok(vec![next]));
+        chain.expect_get_block_metadata().returning(|_| {
+            Ok(parent_metadata(
+                Status::HeaderValid,
+                ChainMembership::Candidate,
+            ))
+        });
+        chain
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(None));
+        chain
+            .expect_mark_block_valid()
+            .times(1)
+            .returning(|_| Ok(()));
+        chain
+            .expect_promote_block()
+            .times(1)
+            .returning(|_| Ok(None));
+
+        let (validation_tx, mut validation_rx) = create_validation_channel();
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            validation_tx,
+            chain,
+            create_monitoring_event_channel(),
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
+        );
+        worker.seed_revalidation().unwrap();
+        let mut queued = Vec::with_capacity(REVALIDATION_WINDOW);
+        assert_eq!(validation_rx.len(), REVALIDATION_WINDOW);
+        validation_rx
+            .recv_many(&mut queued, REVALIDATION_WINDOW)
+            .await;
+
+        worker
+            .validate_mark_promote(last, REVALIDATION_WINDOW as u32 - 1, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == next
+        ));
+        assert!(validation_rx.is_empty());
     }
 
     /// A store read failure while reading the confirmed tip at startup is fatal:
