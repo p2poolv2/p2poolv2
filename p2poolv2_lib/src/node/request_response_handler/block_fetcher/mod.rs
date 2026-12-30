@@ -52,6 +52,8 @@ pub(crate) const FETCH_BATCH_SIZE: usize = 1000;
 struct PendingBlock {
     blockhash: BlockHash,
     preferred_peer: Option<PeerId>,
+    /// A retry after an overflow peer had no copy must wait for the source.
+    source_only: bool,
 }
 
 /// Events sent to the block fetcher from p2p message handlers.
@@ -126,6 +128,8 @@ pub fn create_block_fetcher_channel() -> (BlockFetcherHandle, BlockFetcherReceiv
 struct InFlightRequest {
     peer_id: PeerId,
     requested_at: Instant,
+    /// Present only for a request diverted to a different peer at capacity.
+    retry_source: Option<PeerId>,
 }
 
 /// Error raised by block fetcher.
@@ -265,6 +269,7 @@ impl BlockFetcher {
                 self.backlog.push_back(PendingBlock {
                     blockhash,
                     preferred_peer,
+                    source_only: false,
                 });
                 self.queued.insert(blockhash);
             }
@@ -296,15 +301,28 @@ impl BlockFetcher {
     /// peer, or for a hash not in flight, is ignored, so a peer cannot cancel
     /// a fetch it was never asked for. An ignored request still completes or
     /// times out on its own.
+    ///
+    /// A fallback peer can be on another branch. If it has no usable copy,
+    /// try the announcing peer once without waiting for a new header.
     fn handle_block_not_delivered(&mut self, blockhash: BlockHash, peer_id: PeerId) {
-        let requested_from_peer = self
+        let Some(request) = self
             .in_flight
             .get(&blockhash)
-            .is_some_and(|request| request.peer_id == peer_id);
-        if requested_from_peer {
-            self.handle_block_request_completed(blockhash);
-        } else {
+            .filter(|request| request.peer_id == peer_id)
+        else {
             debug!("Ignoring undelivered block {blockhash} from peer {peer_id} that was not asked");
+            return;
+        };
+        let retry_source = request.retry_source;
+        self.handle_block_request_completed(blockhash);
+        if let Some(source) = retry_source.filter(|source| self.peer_selector.has_peer(source)) {
+            debug!("Retrying undelivered block {blockhash} with its announcing peer");
+            self.queued.insert(blockhash);
+            self.pending.push_back(PendingBlock {
+                blockhash,
+                preferred_peer: Some(source),
+                source_only: true,
+            });
         }
     }
 
@@ -382,6 +400,8 @@ impl BlockFetcher {
     /// limits. When a pending block has a preferred peer
     /// (steady-state inv handling), dispatch to that peer.  Otherwise
     /// use round-robin (initial sync / retry).
+    /// Only an unanswered fallback is pinned to the original source. Give
+    /// other peers a turn if that source still has no capacity.
     async fn dispatch_pending_requests(&mut self) {
         if !self.peer_selector.has_peers() || self.pending.is_empty() {
             return;
@@ -389,7 +409,11 @@ impl BlockFetcher {
 
         let mut dispatch_count = 0usize;
 
-        while let Some(pending_block) = self.pending.front() {
+        let mut remaining = self.pending.len();
+        while remaining > 0
+            && let Some(pending_block) = self.pending.front()
+        {
+            remaining -= 1;
             let blockhash = pending_block.blockhash;
             let preferred_peer = pending_block.preferred_peer;
 
@@ -402,9 +426,23 @@ impl BlockFetcher {
                 continue;
             }
 
-            let peer_id = match self.select_peer_for_block(preferred_peer) {
-                Some(peer_id) => peer_id,
-                None => return,
+            let peer_id = if pending_block.source_only {
+                let Some(source) = preferred_peer.filter(|peer| self.peer_selector.has_peer(peer))
+                else {
+                    self.pending.pop_front();
+                    self.queued.remove(&blockhash);
+                    continue;
+                };
+                if !self.peer_selector.peer_has_capacity(&source) {
+                    self.pending.rotate_left(1);
+                    continue;
+                }
+                source
+            } else {
+                let Some(peer) = self.select_peer_for_block(preferred_peer) else {
+                    return;
+                };
+                peer
             };
 
             let message = Message::GetData(GetData::Block(blockhash));
@@ -424,6 +462,7 @@ impl BlockFetcher {
                 InFlightRequest {
                     peer_id,
                     requested_at: Instant::now(),
+                    retry_source: preferred_peer.filter(|source| *source != peer_id),
                 },
             );
             self.peer_selector.record_dispatch(peer_id);
@@ -492,6 +531,7 @@ impl BlockFetcher {
             self.pending.push_front(PendingBlock {
                 blockhash,
                 preferred_peer: None,
+                source_only: false,
             });
         }
     }
@@ -505,6 +545,100 @@ mod tests {
 
     fn random_blockhash() -> BlockHash {
         BlockHash::from_byte_array(rand::random())
+    }
+
+    #[tokio::test]
+    async fn missing_on_overflow_peer_retries_once_at_the_announcer() {
+        let (_sender, receiver) = create_block_fetcher_channel();
+        let (swarm, _requests) = mpsc::channel(MAX_IN_FLIGHT_PER_PEER + 2);
+        let mut fetcher = BlockFetcher::new(receiver, swarm);
+        let announcer = PeerId::random();
+        let overflow = PeerId::random();
+        fetcher.peer_selector.add_peer(overflow);
+        let hashes = Vec::from_iter(
+            std::iter::repeat_with(random_blockhash).take(MAX_IN_FLIGHT_PER_PEER + 1),
+        );
+        let first = hashes[0];
+        let last = hashes[MAX_IN_FLIGHT_PER_PEER];
+        fetcher.handle_fetch_blocks(hashes, announcer, true).await;
+        assert_eq!(fetcher.in_flight[&last].peer_id, overflow);
+
+        //* A miss on the other branch must wait for capacity at the announcer.
+        fetcher.handle_block_not_delivered(last, overflow);
+        fetcher.dispatch_pending_requests().await;
+        assert!(fetcher.queued.contains(&last));
+        assert!(!fetcher.in_flight.contains_key(&last));
+        fetcher.handle_block_request_completed(first);
+        fetcher.dispatch_pending_requests().await;
+        assert_eq!(fetcher.in_flight[&last].peer_id, announcer);
+
+        //* Ignore a late answer from the first peer and stop after the second miss.
+        fetcher.handle_block_not_delivered(last, overflow);
+        assert_eq!(fetcher.in_flight[&last].peer_id, announcer);
+        fetcher.handle_block_not_delivered(last, announcer);
+        fetcher.dispatch_pending_requests().await;
+        assert!(!fetcher.in_flight.contains_key(&last));
+        assert!(!fetcher.queued.contains(&last));
+        assert!(fetcher.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn removed_announcer_does_not_redirect_a_source_retry() {
+        let (_sender, receiver) = create_block_fetcher_channel();
+        let (swarm, mut requests) = mpsc::channel(2);
+        let mut fetcher = BlockFetcher::new(receiver, swarm);
+        let announcer = PeerId::random();
+        let other = PeerId::random();
+        fetcher.peer_selector.update_peers(vec![announcer, other]);
+        let blockhash = random_blockhash();
+        fetcher.queued.insert(blockhash);
+        fetcher.pending.push_back(PendingBlock {
+            blockhash,
+            preferred_peer: Some(announcer),
+            source_only: true,
+        });
+        fetcher.handle_peer_removed(announcer);
+        fetcher.dispatch_pending_requests().await;
+        assert!(requests.try_recv().is_err());
+        assert!(!fetcher.queued.contains(&blockhash));
+        assert!(fetcher.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_source_does_not_block_another_source_or_refetch_a_broadcast() {
+        let (_sender, receiver) = create_block_fetcher_channel();
+        let (swarm, _requests) = mpsc::channel(MAX_IN_FLIGHT_PER_PEER + 2);
+        let mut fetcher = BlockFetcher::new(receiver, swarm);
+        let busy = PeerId::random();
+        let ready = PeerId::random();
+        let hashes =
+            Vec::from_iter(std::iter::repeat_with(random_blockhash).take(MAX_IN_FLIGHT_PER_PEER));
+        let first = hashes[0];
+        fetcher.handle_fetch_blocks(hashes, busy, true).await;
+        let waiting = random_blockhash();
+        let next = random_blockhash();
+        fetcher.peer_selector.add_peer(ready);
+        fetcher.queued.extend([waiting, next]);
+        fetcher.pending.push_back(PendingBlock {
+            blockhash: waiting,
+            preferred_peer: Some(busy),
+            source_only: true,
+        });
+        fetcher.pending.push_back(PendingBlock {
+            blockhash: next,
+            preferred_peer: Some(ready),
+            source_only: true,
+        });
+        fetcher.dispatch_pending_requests().await;
+        assert_eq!(fetcher.in_flight[&next].peer_id, ready);
+        assert!(!fetcher.in_flight.contains_key(&waiting));
+
+        fetcher.handle_block_request_completed(waiting);
+        fetcher.handle_block_request_completed(first);
+        fetcher.dispatch_pending_requests().await;
+        assert!(!fetcher.in_flight.contains_key(&waiting));
+        assert!(!fetcher.queued.contains(&waiting));
+        assert!(fetcher.pending.is_empty());
     }
 
     #[tokio::test]
@@ -1100,6 +1234,7 @@ mod tests {
         fetcher.pending.push_back(PendingBlock {
             blockhash,
             preferred_peer: None,
+            source_only: false,
         });
 
         fetcher.dispatch_pending_requests().await;

@@ -108,6 +108,11 @@ impl PeerSelector {
         }
     }
 
+    /// Whether this peer can still be selected once its requests finish.
+    pub(super) fn has_peer(&self, peer_id: &PeerId) -> bool {
+        self.peers.contains_key(peer_id)
+    }
+
     /// Returns true if there are known peers.
     pub(super) fn has_peers(&self) -> bool {
         !self.peers.is_empty()
