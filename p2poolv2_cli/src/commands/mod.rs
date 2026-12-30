@@ -199,6 +199,12 @@ fn validate(cli: &Cli) -> Result<(), &'static str> {
         }) if cli.db_path.is_some() => {
             Err("--share-block-transactions cannot be used with --db-path")
         }
+        Some(Commands::Shares {
+            template_merkle_branches: true,
+            ..
+        }) if cli.db_path.is_some() => {
+            Err("--template-merkle-branches cannot be used with --db-path")
+        }
         Some(
             Commands::Shares { dot: true, .. }
             | Commands::Candidates { dot: true, .. }
@@ -411,6 +417,16 @@ mod tests {
         assert_eq!(
             validate(&cli),
             Err("--share-block-transactions cannot be used with --db-path")
+        );
+    }
+
+    #[test]
+    fn offline_shares_rejects_merkle_branches() {
+        let cli =
+            Cli::try_parse_from(["p2poolv2_cli", "shares", "-m", "--db-path", "/store"]).unwrap();
+        assert_eq!(
+            validate(&cli),
+            Err("--template-merkle-branches cannot be used with --db-path")
         );
     }
 
