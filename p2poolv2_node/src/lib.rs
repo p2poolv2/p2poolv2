@@ -479,6 +479,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             sender,
             node_handle.clone(),
             chain_store_handle.clone(),
+            template_rx_for_handles.clone(),
         ));
     }
     info!("Node started");

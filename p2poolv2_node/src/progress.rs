@@ -7,12 +7,16 @@
 use bitcoin::Work;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
+use p2poolv2_lib::stratum::work::prepared_notify::PreparedNotifyParams;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{self, Instant};
 use tracing::{info, warn};
 
+/// Allow a full 60 second RPC attempt plus three normal polls.
+const TEMPLATE_LIMIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_secs(2);
 const CONTACT_GRACE: Duration = Duration::from_secs(30);
 const STALL_LIMIT: Duration = Duration::from_secs(300);
@@ -25,6 +29,21 @@ struct Progress {
 }
 
 impl Progress {
+    /// Do not let newly confirmed shares hide a loss of Bitcoin templates.
+    fn ready(
+        &mut self,
+        now: Instant,
+        sample: Option<(Work, bool)>,
+        template_age: Option<Duration>,
+    ) -> bool {
+        let advancing = self.observe(now, sample);
+        if template_age.is_none_or(|age| age >= TEMPLATE_LIMIT) {
+            self.last_advance = None;
+            return false;
+        }
+        advancing
+    }
+
     /// Track a confirmed work high-water mark even during isolation. Reconnecting
     /// to a peer or replaying an old tip alone cannot reopen the listener.
     fn observe(&mut self, now: Instant, sample: Option<(Work, bool)>) -> bool {
@@ -74,18 +93,20 @@ fn publish(sender: &watch::Sender<bool>, ready: bool) {
         if ready {
             info!("Share chain advancing with peers, enabling Stratum");
         } else {
-            warn!("Share chain unavailable, pausing Stratum until confirmed work advances");
+            warn!("Share progress or Bitcoin template unavailable, pausing Stratum");
         }
         sender.send_replace(ready);
     }
 }
 
 /// Permit at most one in-flight sample, including when a database read stalls.
-/// Closing the server's receiver stops the monitor.
+/// Closing the server's receiver stops the monitor. A new share cannot
+/// refresh the timer for a cached Bitcoin template.
 pub(super) async fn monitor(
     sender: watch::Sender<bool>,
     node: NodeHandle,
     chain: ChainStoreHandle,
+    templates: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
 ) {
     let mut progress = Progress::default();
     while !sender.is_closed() {
@@ -103,7 +124,11 @@ pub(super) async fn monitor(
                 }
             }
         };
-        publish(&sender, progress.observe(Instant::now(), observation));
+        let age = templates
+            .borrow()
+            .as_ref()
+            .and_then(|job| job.bitcoin_template_age());
+        publish(&sender, progress.ready(Instant::now(), observation, age));
         time::sleep(POLL).await;
     }
 }
@@ -111,6 +136,33 @@ pub(super) async fn monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_progress_cannot_renew_an_expired_bitcoin_template() {
+        let mut guard = Progress::default();
+        let now = Instant::now();
+        let first = Work::from_le_bytes([1; 32]);
+        let second = Work::from_le_bytes([2; 32]);
+        let third = Work::from_le_bytes([3; 32]);
+        let fresh = Work::from_le_bytes([4; 32]);
+        assert!(!guard.ready(now, Some((first, true)), None));
+        assert!(guard.ready(now + POLL, Some((second, true)), Some(POLL)));
+        assert!(!guard.ready(
+            now + TEMPLATE_LIMIT,
+            Some((third, true)),
+            Some(TEMPLATE_LIMIT)
+        ));
+        assert!(!guard.ready(
+            now + TEMPLATE_LIMIT + POLL,
+            Some((third, true)),
+            Some(Duration::ZERO)
+        ));
+        assert!(guard.ready(
+            now + TEMPLATE_LIMIT + POLL * 2,
+            Some((fresh, true)),
+            Some(POLL)
+        ));
+    }
 
     #[test]
     fn a_cached_tip_is_not_evidence_of_progress() {

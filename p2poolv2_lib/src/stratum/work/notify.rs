@@ -16,6 +16,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, PreparedNotifyParamsBuilder};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::{debug, error};
 
 /// Session-level context for building notify messages.
@@ -131,13 +132,16 @@ pub type NotifyReceiver = mpsc::Receiver<NotifyCmd>;
 /// Build a PreparedNotifyParams and publish it via the watch channel.
 ///
 /// Returns Ok(()) on success, or Err if all receivers have been dropped.
+/// Keep the original receipt time when a new share changes only the payout.
 fn publish_prepared_notify(
     template: &Arc<BlockTemplate>,
+    received_at: Instant,
     clean_jobs: bool,
     context: &mut NotifyContext,
     template_tx: &watch::Sender<Option<Arc<PreparedNotifyParams>>>,
 ) -> Result<(), WorkError> {
-    let prepared = build_prepared_notify(template, clean_jobs, context)?;
+    let mut prepared = build_prepared_notify(template, clean_jobs, context)?;
+    prepared.received_at = Some(received_at);
     template_tx
         .send(Some(Arc::new(prepared)))
         .map_err(|_| WorkError {
@@ -159,6 +163,7 @@ fn publish_prepared_notify(
 /// has moved past, with nothing to age the job out and only a repeated error
 /// log to show for it. The block template fetcher shuts the node down on the
 /// same class of failure.
+/// Only a new template from Bitcoin Core refreshes the Bitcoin work timer.
 pub async fn start_notify(
     mut notifier_rx: mpsc::Receiver<NotifyCmd>,
     template_tx: watch::Sender<Option<Arc<PreparedNotifyParams>>>,
@@ -180,18 +185,20 @@ pub async fn start_notify(
         payout,
     };
 
-    let mut latest_template: Option<Arc<BlockTemplate>> = None;
+    let mut latest_template: Option<(Arc<BlockTemplate>, Instant)> = None;
 
     while let Some(cmd) = notifier_rx.recv().await {
         match cmd {
             NotifyCmd::SendToAll { template } => {
-                let clean_jobs = latest_template.is_none()
-                    || latest_template.as_ref().unwrap().previousblockhash
-                        != template.previousblockhash;
-                latest_template = Some(Arc::clone(&template));
+                let received_at = Instant::now();
+                let clean_jobs = latest_template
+                    .as_ref()
+                    .is_none_or(|(last, _)| last.previousblockhash != template.previousblockhash);
+                latest_template = Some((Arc::clone(&template), received_at));
 
                 if let Err(error) = publish_prepared_notify(
                     &template,
+                    received_at,
                     clean_jobs,
                     &mut notify_context,
                     &template_tx,
@@ -201,11 +208,15 @@ pub async fn start_notify(
                 }
             }
             NotifyCmd::NewNotify => {
-                if let Some(ref template) = latest_template {
+                if let Some((ref template, received_at)) = latest_template {
                     debug!("NewNotify: sending notify with latest template");
-                    if let Err(error) =
-                        publish_prepared_notify(template, true, &mut notify_context, &template_tx)
-                    {
+                    if let Err(error) = publish_prepared_notify(
+                        template,
+                        received_at,
+                        true,
+                        &mut notify_context,
+                        &template_tx,
+                    ) {
                         error!("Failed to publish new notify, shutting down: {error}");
                         return;
                     }
@@ -235,6 +246,7 @@ mod tests {
     use std::collections::HashMap;
     use std::str::FromStr;
     use tokio::sync::mpsc;
+    use tokio::time::{Duration, advance};
 
     /// Create a mock payout that returns a fixed output distribution.
     fn mock_payout_with_distribution(distribution: Vec<OutputPair>) -> MockPayoutDistribution {
@@ -370,7 +382,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_start_notify() {
         // Create watch channel for prepared templates
         let (template_tx, mut template_rx) =
@@ -444,6 +456,24 @@ mod tests {
             prepared.is_some(),
             "Watch channel should contain PreparedNotifyParams"
         );
+
+        //* A share refresh preserves the age of the last Bitcoin job.
+        advance(Duration::from_secs(93)).await;
+        notify_tx.send(NotifyCmd::NewNotify).await.unwrap();
+        template_rx.changed().await.unwrap();
+        let reused = template_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(reused.bitcoin_template_age(), Some(Duration::from_secs(93)));
+
+        //* A successful poll resets the clock even with the same Bitcoin parent.
+        notify_tx
+            .send(NotifyCmd::SendToAll {
+                template: Arc::new(serde_json::from_value(gbt_json).unwrap()),
+            })
+            .await
+            .unwrap();
+        template_rx.changed().await.unwrap();
+        let refreshed = template_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(refreshed.bitcoin_template_age(), Some(Duration::ZERO));
 
         // Verify we can build a per-miner notify from the prepared template
         let miner_pubkey: CompressedPublicKey =
