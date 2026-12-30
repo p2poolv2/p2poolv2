@@ -1150,7 +1150,7 @@ and existing share chain stores must be cleared.
   scanned the entire gap to the candidate tip (up to 50k+ entries),
   causing ~25ms delays per call during sync.
 
-## [v0.10.15] - 2026-05-19
+## [v0.10.16] - 2026-05-19
 
 ### Fixed
 
