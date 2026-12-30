@@ -154,21 +154,15 @@ themselves are already organised by then.
 
 ### Retrying a block that failed without a verdict
 
-A `Recoverable` or `StoreAccess` validation failure leaves the block at
-`HeaderValid`, never `Invalid`. Only re-delivery revalidates it:
-`handle_share_block` re-sends `ValidationEvent::ValidateBlockHash` for any block
-already in the store that is not yet confirmed (`share_blocks.rs`), and that
-handler serves both peer broadcasts and `GetData` responses. Nothing else does:
-a candidate reorg never re-validates, and the block fetcher will not re-request
-the body since `share_block_exists` is true. The retry is therefore
-opportunistic -- it depends on a peer sending the block again, which this node
-does not solicit.
+A `Recoverable` or `StoreAccess` failure in the validation worker leaves the
+block at `HeaderValid`. The fetcher already has the body. A peer re-delivery,
+the startup scan or a deferred candidate read can submit its hash for
+validation again. A failure alone never triggers another attempt.
 
 The BlockReceiver's ancestry gate (below) makes the common causes unreachable,
 but not all of them: `collect_recent_ancestors` walks `MAX_UNCLES_DEPTH` of
-ancestry, and an uncle's `expected_height` may be absent. Until a re-delivery
-arrives, such a block stalls, and in the PPLNS zone a stalled candidate stops
-confirmation at its height.
+ancestry, and an uncle's `expected_height` may be absent. In the PPLNS zone
+a stalled candidate stops confirmation at its height until a retry succeeds.
 
 ### BlockReceiver ancestry gate
 
@@ -414,9 +408,9 @@ organise path -- 512 + 1024 entries, rather than the 8192 + 16384 they held
 before, which allowed several GB of bodies in flight. The channel is pure
 backpressure between the parallel validation tasks and the serial organise
 worker, so a deeper queue buys no throughput and only widens the zone-tiering
-window. `PENDING_BLOCKS_CAPACITY` is sized at twice the channel because a child
-can sit a full channel ahead of its parent, and overflow there drops a block
-that is already stored and will not be re-fetched.
+window. `PENDING_BLOCKS_CAPACITY` bounds side branches and transient
+retries. Candidates waiting on their parents use the store and two heights
+regardless of how far validation falls behind.
 
 The BlockReceiver's `pending` buffer also holds whole `ShareBlock`s,
 before they are stored. It is capped at `MAX_PENDING_BLOCKS` (1000)
@@ -523,25 +517,23 @@ is fixed by chain position and so is reorg-invariant.
 
 ### Parent-gated block processing
 
-`OrganiseEvent::Block`s arrive in validation-completion order, not parent-child
-order (the validation worker runs one task per block). To validate each block
-exactly once with all its dependencies present, `process_share_block` gates a
-block on its parent's state (`parent_state`) *before* any chain-context
-validation:
+Parallel validation tasks can finish out of order. Before chain-context
+validation, `process_share_block` checks the block's parent.
 
-- **Parent `Invalid`** -- the block is invalid by descent; drop it.
-- **Parent metadata `Unknown`** -- drop it; it re-arrives when its parent does.
-- **Parent `Pending`** (stored but not yet `BlockValid`) -- buffer the block in
-  `pending_blocks`, keyed by the parent's height. This is the only wait-and-retry
-  state, and the decision is a cheap metadata read, not a validation attempt.
-- **Parent `Valid`** (`BlockValid` or `Confirmed`) -- run `validate_mark_promote`.
-  Because the parent is validated, every dependency the checks need is present, so
-  a failure is classified by `FailureKind` and handled as above (Consensus ->
-  Invalid, StoreAccess -> fatal, Recoverable -> retry).
+- An invalid parent makes the child invalid by descent. Missing metadata
+  leaves it for re-delivery.
+- A `BlockValid` or confirmed parent allows `validate_mark_promote` to run.
+- Otherwise the child waits. The worker keeps side branches in
+  `pending_blocks` because a height alone cannot identify a sibling.
 
-Deferral is driven purely by *parent validation state*, not by the block's height
-relative to the confirmed tip. There is no forward-by-height scan chasing children
-of the confirmed tip -- the removed `try_fallback_confirmation`.
+For a waiting candidate the worker records the highest deferred height.
+It starts at the candidate fork with confirmed and advances after validation
+or confirmation. When a validation slot opens it reads the current candidate
+index, skips any already valid prefix and sends one stored hash through
+`ValidateBlockHash`. A missing body stops the read until the fetcher supplies
+it. A branch change or invalidation resets the starting point. A retry at the
+same tip cannot schedule itself. If the startup scan cannot queue even the
+first hash, the same path resumes the scan when capacity returns.
 
 When a block becomes `BlockValid` (or is promoted), `drain_pending_blocks`
 re-attempts the blocks buffered under that height and walks contiguously upward,
@@ -585,13 +577,8 @@ Within a single `WriteBatch`, reads from the DB return pre-batch (committed) sta
 Dependencies are resolved *before* validation, not after it. The BlockReceiver
 holds a block in `pending` until its ancestry is available (see "BlockReceiver
 ancestry gate") and `drive_descendants` releases buffered blocks as each
-ancestor commits. Separately, the organise worker buffers blocks whose parent
-is not yet `BlockValid` in `pending_blocks`, draining them by height as
-confirmation advances.
-
-There is no cascade back through the validation channel: a block that reaches
-the validation worker and fails is not re-enqueued by anything (see "Retrying a
-block that failed without a verdict").
+ancestor commits. The organise worker then applies the parent gate described
+above. A failure in the validation worker cannot schedule its own retry.
 
 ### PPLNS zone tiering
 

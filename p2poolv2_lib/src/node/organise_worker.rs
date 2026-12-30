@@ -54,14 +54,8 @@ use tracing::{debug, error, info, warn};
 /// notes in docs/architecture/share-processing-pipeline.md).
 const ORGANISE_CHANNEL_CAPACITY: usize = 512;
 
-/// Maximum number of blocks buffered while waiting for ancestor
-/// confirmation during sync.
-///
-/// Sized against the channel rather than picked independently: a block is
-/// buffered when its parent is not yet `BlockValid`, and a child can sit at
-/// most a full channel ahead of its parent, so the buffer must be able to hold
-/// a channel's worth of out-of-order arrivals. The headroom matters because
-/// overflow drops a block that is already stored, which nothing re-fetches.
+/// Bound retries and side branches to two channels of out-of-order
+/// arrivals. A waiting candidate remains in the store and uses no slot.
 const PENDING_BLOCKS_CAPACITY: usize = 2 * ORGANISE_CHANNEL_CAPACITY;
 
 /// Upper bound on how many stranded blocks the startup re-validation seed
@@ -214,10 +208,12 @@ pub struct OrganiseWorker {
     /// `notify_if_mining_base_moved`.
     last_notified_mining_base: Option<BlockHash>,
     pending_drops: PendingDrops,
-    /// Blocks deferred because their parent is not yet validated, keyed by the
-    /// parent's expected height. Multiple blocks may share the same parent
-    /// height during forks or rapid sync. Drained when the parent becomes
-    /// BlockValid or confirmed.
+    /// Highest waiting candidate. The bodies stay in the store. A single
+    /// height is eligible for revalidation at a time, even under backpressure.
+    deferred_through: u32,
+    next_deferred: Option<u32>,
+    /// Side branches and transient retries keyed by the parent's expected
+    /// height. Only the candidate chain can be recovered by height alone.
     pending_blocks: BTreeMap<u32, Vec<BufferedBlock>>,
 }
 
@@ -295,6 +291,8 @@ impl OrganiseWorker {
             notify_tx,
             pplns_window,
             pending_drops: PendingDrops::default(),
+            deferred_through: 0,
+            next_deferred: None,
             share_validator,
             metrics,
             candidate_changed,
@@ -332,7 +330,7 @@ impl OrganiseWorker {
         self.advance_confirmed_and_drain().await?;
         self.notify_if_mining_base_moved().await;
 
-        while let Some(wakeup) = self.next_wakeup().await {
+        while let Some(wakeup) = self.next_wakeup().await? {
             match wakeup {
                 OrganiseWakeup::Event(OrganiseEvent::Block {
                     share_block,
@@ -345,6 +343,7 @@ impl OrganiseWorker {
                     self.handle_invalid_block_event(blockhash).await?;
                 }
                 OrganiseWakeup::CandidateChanged => {
+                    self.restart_deferred()?;
                     self.advance_confirmed_and_drain().await?;
                 }
             }
@@ -366,11 +365,25 @@ impl OrganiseWorker {
     /// A pending candidate changed signal is taken first, so confirmation
     /// catches up before the events queued behind it. It holds one stored
     /// permit at most, so it cannot starve the channel.
-    async fn next_wakeup(&mut self) -> Option<OrganiseWakeup> {
-        tokio::select! {
-            biased;
-            () = self.candidate_changed.notified() => Some(OrganiseWakeup::CandidateChanged),
-            event = self.organise_rx.recv() => event.map(OrganiseWakeup::Event),
+    ///
+    /// Reserve a validation slot alongside the receive. Waiting for a slot
+    /// alone would deadlock when validation is waiting on this worker.
+    async fn next_wakeup(&mut self) -> Result<Option<OrganiseWakeup>, OrganiseError> {
+        loop {
+            tokio::select! {
+                biased;
+                () = self.candidate_changed.notified() => return Ok(Some(OrganiseWakeup::CandidateChanged)),
+                permit = self.validation_tx.reserve(), if self.next_deferred.is_some() => {
+                    if let (Some(height), Ok(permit)) = (self.next_deferred.take(), permit)
+                        && let Some(blockhash) = self.stored_candidate(height).map_err(|error| OrganiseError {
+                            message: format!("Failed to read deferred candidate at {height}: {error}"),
+                        })?
+                    {
+                        permit.send(ValidationEvent::ValidateBlockHash(blockhash));
+                    }
+                }
+                event = self.organise_rx.recv() => return Ok(event.map(OrganiseWakeup::Event)),
+            }
         }
     }
 
@@ -452,6 +465,7 @@ impl OrganiseWorker {
             );
             return Ok(());
         }
+        self.restart_deferred()?;
         self.advance_confirmed_and_drain().await
     }
 
@@ -499,6 +513,67 @@ impl OrganiseWorker {
         }
     }
 
+    /// With no seed in flight, the store must supply the whole waiting
+    /// range. The candidate chain may have changed since the startup scan.
+    fn defer_startup(&mut self, from_height: u32) -> Result<(), OrganiseError> {
+        let tip = self
+            .chain_store_handle
+            .get_candidate_tip_height()
+            .map_err(|error| OrganiseError {
+                message: format!("Cannot read candidate tip for deferred validation: {error}"),
+            })?;
+        self.deferred_through = tip.unwrap_or(0);
+        self.next_deferred = (self.deferred_through >= from_height).then_some(from_height);
+        Ok(())
+    }
+
+    /// Anchor a new backlog at the fork with confirmed, even on a shorter
+    /// branch. A deferred child must not keep requesting its own parent.
+    fn restart_deferred(&mut self) -> Result<(), OrganiseError> {
+        if self.deferred_through == 0 {
+            return Ok(());
+        }
+        let first = self
+            .revalidation_start_height()
+            .map_err(|error| OrganiseError {
+                message: format!("Cannot find the start of deferred validation: {error}"),
+            })?;
+        self.next_deferred = Some(first);
+        Ok(())
+    }
+
+    /// Progress, never a retry at the same tip, enables the next read.
+    fn resume_after(&mut self, height: u32) {
+        if height >= self.deferred_through {
+            self.deferred_through = 0;
+            self.next_deferred = None;
+        } else {
+            self.next_deferred = Some(height + 1);
+        }
+    }
+
+    /// Resolve the current branch when a slot opens. A fork may have a
+    /// BlockValid prefix below the confirmed tip. Stop at a missing body
+    /// and let the fetcher supply it before considering its descendants.
+    fn stored_candidate(&self, from: u32) -> Result<Option<BlockHash>, StoreError> {
+        for height in from..=self.deferred_through {
+            let blockhash = match self.chain_store_handle.get_candidate_at_height(height) {
+                Ok(blockhash) => blockhash,
+                Err(StoreError::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let metadata = self.chain_store_handle.get_block_metadata(&blockhash)?;
+            if metadata.status != Status::BlockValid && metadata.chain != ChainMembership::Confirmed
+            {
+                let ready = metadata.chain == ChainMembership::Candidate
+                    && metadata.status == Status::HeaderValid
+                    && self.chain_store_handle.share_block_exists(&blockhash);
+                return Ok(ready.then_some(blockhash));
+            }
+        }
+        Ok(None)
+    }
+
     /// Gate a block on its parent's state, then buffer, drop, or
     /// validate-and-promote it. Shared by fresh events and the drain path.
     async fn process_share_block(
@@ -527,6 +602,17 @@ impl OrganiseWorker {
             ParentState::Unknown => {
                 debug!("Dropping {blockhash}: parent metadata unavailable");
                 Ok(ProcessOutcome::Dropped)
+            }
+            ParentState::Stranded(parent_height) | ParentState::Pending(parent_height)
+                if matches!(origin, BlockOrigin::Arrival)
+                    && self.chain_store_handle.is_candidate(&blockhash) =>
+            {
+                let first = self.deferred_through == 0;
+                self.deferred_through = self.deferred_through.max(parent_height.saturating_add(1));
+                if first {
+                    self.restart_deferred()?;
+                }
+                Ok(ProcessOutcome::Buffered)
             }
             ParentState::Stranded(parent_height) => {
                 if matches!(origin, BlockOrigin::Arrival) {
@@ -564,11 +650,14 @@ impl OrganiseWorker {
     /// block on that fork sits at or below the tip, and a shorter fork with
     /// more work lies below it entirely.
     ///
+    /// If no hash fits, no completion can wake the worker. Resume from
+    /// the store as soon as the first validation slot becomes available.
+    ///
     /// A store read failure (the start height or the stranded scan) is fatal:
     /// it must not be mistaken for an empty chain, which would run a full-history
     /// recovery scan and continue past a real store fault. An empty chain scans
     /// from the first height.
-    fn seed_revalidation(&self) -> Result<(), OrganiseError> {
+    fn seed_revalidation(&mut self) -> Result<(), OrganiseError> {
         let from_height = self
             .revalidation_start_height()
             .map_err(|error| OrganiseError {
@@ -583,6 +672,7 @@ impl OrganiseWorker {
         if stranded.is_empty() {
             return Ok(());
         }
+        let first = stranded[0];
         info!(
             "Re-driving validation of {} stranded block(s) from candidate height {from_height} at startup",
             stranded.len()
@@ -592,6 +682,9 @@ impl OrganiseWorker {
                 .validation_tx
                 .try_send(ValidationEvent::ValidateBlockHash(blockhash))
             {
+                if blockhash == first && matches!(send_error, TrySendError::Full(_)) {
+                    self.defer_startup(from_height)?;
+                }
                 // A full or closed channel ends the seed but is not fatal: the
                 // inline re-drive picks up the remainder as descendants arrive.
                 debug!("Stopping startup re-validation seed at {blockhash}: {send_error}");
@@ -774,6 +867,7 @@ impl OrganiseWorker {
                         self.buffer_block(parent_height, share_block, content_validated);
                         return Ok(ProcessOutcome::NotAdvanced);
                     }
+                    self.restart_deferred()?;
                     return Ok(ProcessOutcome::Invalidated);
                 }
                 FailureKind::StoreAccess => {
@@ -846,6 +940,9 @@ impl OrganiseWorker {
                 // Marked BlockValid above even if it did not promote to confirmed
                 // yet (e.g. its parent is not confirmed), so its dependents can be
                 // drained from its height.
+                if self.deferred_through != 0 && self.chain_store_handle.is_candidate(&blockhash) {
+                    self.resume_after(parent_height + 1);
+                }
                 Ok(ProcessOutcome::Advanced(parent_height + 1))
             }
             Err(StoreError::ChannelClosed) => {
@@ -911,7 +1008,8 @@ impl OrganiseWorker {
     /// reads the shared window without updating it. The share feed and the
     /// effort numerator are per block: one promotion can confirm a whole
     /// prefix, and every block in it did real work.
-    async fn confirmed_advanced(&self, previous_tip: Option<u32>, new_tip: u32) {
+    async fn confirmed_advanced(&mut self, previous_tip: Option<u32>, new_tip: u32) {
+        self.resume_after(new_tip);
         self.update_pplns_window();
 
         let from = previous_tip.map_or(new_tip, |tip| (tip + 1).min(new_tip));
@@ -1161,6 +1259,7 @@ mod tests {
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership};
     use crate::stratum::work::notify::{NotifyCmd, NotifyReceiver};
     use crate::test_utils::TestShareBlockBuilder;
+    use bitcoin::hashes::Hash;
     use std::collections::HashMap;
 
     #[test]
@@ -1292,6 +1391,109 @@ mod tests {
             status,
             chain,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_candidate_body_stops_reads_until_progress() {
+        let child = TestShareBlockBuilder::new().build();
+        let parent = child.header.prev_share_blockhash;
+        let mut worker = worker_with_parent_metadata(
+            Ok(parent_metadata(
+                Status::HeaderValid,
+                ChainMembership::Candidate,
+            )),
+            false,
+        );
+        worker
+            .chain_store_handle
+            .expect_is_candidate()
+            .return_const(true);
+        worker
+            .chain_store_handle
+            .expect_get_candidate_at_height()
+            .times(1)
+            .return_once(move |height| {
+                assert_eq!(height, 1);
+                Ok(parent)
+            });
+        let (validation_tx, validation_rx) = create_validation_channel();
+        worker.validation_tx = validation_tx;
+
+        worker
+            .process_share_block(child.clone(), true)
+            .await
+            .unwrap();
+        assert!(worker.next_wakeup().await.unwrap().is_none());
+        worker.process_share_block(child, true).await.unwrap();
+        assert!(worker.next_wakeup().await.unwrap().is_none());
+        assert!(worker.pending_blocks.is_empty());
+        assert!(validation_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_startup_channel_resumes_after_the_valid_prefix_on_a_shorter_fork() {
+        let prefix = BlockHash::hash(b"prefix");
+        let next = BlockHash::hash(b"next");
+        let mut chain = MockChainStoreHandle::new();
+        chain.expect_get_tip_height().returning(|| Ok(Some(12)));
+        chain
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(8)));
+        chain
+            .expect_get_candidate_at_height()
+            .returning(move |height| match height {
+                7 => Ok(prefix),
+                8 => Ok(next),
+                _ => Err(StoreError::NotFound("shorter candidate branch".into())),
+            });
+        chain
+            .expect_find_fork_point_height()
+            .returning(|_| Ok(Some(6)));
+        chain.expect_get_block_metadata().returning(move |hash| {
+            let status = if *hash == prefix {
+                Status::BlockValid
+            } else {
+                Status::HeaderValid
+            };
+            Ok(parent_metadata(status, ChainMembership::Candidate))
+        });
+        chain.expect_share_block_exists().return_const(true);
+        chain
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(move |_, _| Ok(vec![next]));
+        let (validation_tx, mut validation_rx) = mpsc::channel(1);
+        let occupied = validation_tx.clone().reserve_owned().await.unwrap();
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            validation_tx,
+            chain,
+            create_monitoring_event_channel(),
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+            create_candidate_changed_signal(),
+        );
+        worker.seed_revalidation().unwrap();
+        assert_eq!(worker.next_deferred, Some(7));
+        assert_eq!(worker.deferred_through, 8);
+        drop(occupied);
+        assert!(worker.next_wakeup().await.unwrap().is_none());
+        assert!(matches!(
+            validation_rx.try_recv(),
+            Ok(ValidationEvent::ValidateBlockHash(hash)) if hash == next
+        ));
+        assert!(validation_rx.is_empty());
+
+        worker.deferred_through = 12;
+        assert_eq!(worker.stored_candidate(9).unwrap(), None);
+        worker.resume_after(12);
+        assert_eq!(worker.stored_candidate(7).unwrap(), None);
+
+        drop(validation_rx);
+        worker.seed_revalidation().unwrap();
+        assert_eq!(worker.next_deferred, None);
+        assert_eq!(worker.deferred_through, 0);
     }
 
     #[tokio::test]
@@ -1777,6 +1979,7 @@ mod tests {
     async fn test_block_not_marked_valid_when_parent_unvalidated() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         //* New work is not under test: no mining base, so no NewNotify.
         mock_chain_handle
             .expect_get_mining_base()
@@ -2863,6 +3066,7 @@ mod tests {
     async fn test_organise_worker_buffers_block_when_parent_above_confirmed_tip() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         //* New work is not under test: no mining base, so no NewNotify.
         mock_chain_handle
             .expect_get_mining_base()
@@ -3575,6 +3779,7 @@ mod tests {
 
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -4204,7 +4409,8 @@ mod tests {
     /// Layout: GP is confirmed (height 2); P (height 3) and C (height 4) are a
     /// candidate fork at/below the confirmed tip. C is delivered before P. On
     /// the pre-fix code C is validated immediately, gate-blocked to HeaderValid,
-    /// and never re-marked; here it is buffered and re-marked via the drain.
+    /// and never re-marked. Here the worker must accept P even when validation
+    /// has no capacity, then request C from the store once a slot opens.
     #[tokio::test]
     async fn test_out_of_order_child_becomes_valid_after_parent() {
         use std::collections::HashSet;
@@ -4212,6 +4418,7 @@ mod tests {
 
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().return_const(true);
         //* New work is not under test: no mining base, so no NewNotify.
         mock_chain_handle
             .expect_get_mining_base()
@@ -4220,8 +4427,9 @@ mod tests {
         //* scans from confirmed tip + 1.
         mock_chain_handle
             .expect_get_candidate_at_height()
+            .withf(|height| *height == 2)
             .returning(|_| Err(StoreError::NotFound("not under test".to_string())));
-        //* Each event is a first delivery: the block is not BlockValid yet.
+        //* Neither block has a verdict when its event arrives.
         mock_chain_handle
             .expect_has_status()
             .returning(|_, _| false);
@@ -4250,6 +4458,11 @@ mod tests {
             .nonce(0xe9695792)
             .build();
         let c_hash = c.block_hash();
+        mock_chain_handle
+            .expect_get_candidate_at_height()
+            .withf(|height| *height == 4)
+            .times(1)
+            .return_once(move |_| Ok(c_hash));
 
         // Records which blocks have been marked BlockValid; the metadata mock
         // reflects the transition so a drained child sees a now-valid parent.
@@ -4258,7 +4471,7 @@ mod tests {
         let marked_meta = marked.clone();
         mock_chain_handle
             .expect_share_block_exists()
-            .returning(|_| false);
+            .return_const(true);
         mock_chain_handle
             .expect_get_block_metadata()
             .returning(move |hash| {
@@ -4314,9 +4527,12 @@ mod tests {
 
         let monitoring_tx = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
+        //* Hold the only validation slot until the worker accepts both events.
+        let (validation_tx, mut validation_rx) = mpsc::channel(1);
+        let occupied = validation_tx.clone().reserve_owned().await.unwrap();
         let worker = OrganiseWorker::new(
             organise_rx,
-            create_validation_channel().0,
+            validation_tx,
             mock_chain_handle,
             monitoring_tx,
             notify_tx,
@@ -4329,7 +4545,7 @@ mod tests {
         // Deliver the child before the parent (out of order).
         organise_tx
             .send(OrganiseEvent::Block {
-                share_block: c,
+                share_block: c.clone(),
                 content_validated: true,
             })
             .await
@@ -4341,9 +4557,29 @@ mod tests {
             })
             .await
             .unwrap();
+        let worker_task = tokio::spawn(worker.run());
+        drop(
+            organise_tx
+                .reserve_many(organise_tx.max_capacity())
+                .await
+                .unwrap(),
+        );
+        //* Release the slot and replay the child requested from the store.
+        drop(occupied);
+        assert!(matches!(
+            validation_rx.recv().await,
+            Some(ValidationEvent::ValidateBlockHash(hash)) if hash == c_hash
+        ));
+        organise_tx
+            .send(OrganiseEvent::Block {
+                share_block: c,
+                content_validated: true,
+            })
+            .await
+            .unwrap();
         drop(organise_tx);
-
-        worker.run().await.unwrap();
+        worker_task.await.unwrap().unwrap();
+        assert!(validation_rx.is_empty());
 
         let marked = marked.lock().unwrap();
         assert!(marked.contains(&p_hash), "parent P must be BlockValid");
@@ -4366,6 +4602,7 @@ mod tests {
     async fn test_buffered_follow_up_drains_intermediate_confirmed_heights() {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         //* Each event is a first delivery: the block is not BlockValid yet.
         mock_chain_handle
             .expect_has_status()
@@ -4574,6 +4811,7 @@ mod tests {
             .build();
 
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -4654,6 +4892,7 @@ mod tests {
             .build();
 
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle.expect_is_candidate().returning(|_| false);
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -4796,7 +5035,7 @@ mod tests {
     /// it must not be silently treated as an empty chain, which would run a
     /// full-history recovery scan and continue past a real store fault.
     #[tokio::test]
-    async fn test_startup_seed_is_fatal_on_confirmed_tip_read_error() {
+    async fn revalidation_propagates_store_read_errors() {
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
             .expect_get_tip_height()
@@ -4805,9 +5044,16 @@ mod tests {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let monitoring_tx = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
-        let worker = OrganiseWorker::new(
+        mock_chain_handle
+            .expect_get_candidate_at_height()
+            .returning(|_| Err(StoreError::Database("candidate read failure".into())));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Err(StoreError::Database("candidate tip read failure".into())));
+        let (validation_tx, validation_rx) = create_validation_channel();
+        let mut worker = OrganiseWorker::new(
             organise_rx,
-            create_validation_channel().0,
+            validation_tx,
             mock_chain_handle,
             monitoring_tx,
             notify_tx,
@@ -4817,6 +5063,12 @@ mod tests {
             create_candidate_changed_signal(),
         );
 
+        assert!(worker.defer_startup(1).is_err());
+        worker.deferred_through = 2;
+        assert!(worker.restart_deferred().is_err());
+        worker.next_deferred = Some(1);
+        assert!(worker.next_wakeup().await.is_err());
+        assert!(validation_rx.is_empty());
         let result = worker.run().await;
         assert!(
             result.is_err(),

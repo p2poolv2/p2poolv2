@@ -92,7 +92,7 @@ Every channel is bounded, and every edge has an explicit policy:
 | EmissionWorker -> ValidationWorker | 8192 | awaited send |
 | Stratum connection -> PplnsShareWorker | 1000 | awaited send (enqueue only) |
 | ValidationWorker -> OrganiseWorker | 512 | awaited send, holding the validation permit |
-| OrganiseWorker -> ValidationWorker (stranded re-drive, startup seed) | 8192 | `try_send`; skip (next arrival re-drives) |
+| OrganiseWorker -> ValidationWorker | 8192 | `try_send` for startup and side parents, `reserve` alongside receive for deferred candidates |
 | ResponseWorker -> OrganiseWorker (candidate changed signal) | 1 stored permit (`Notify`) | `notify_one`, never blocks; repeats collapse into one permit, never lost |
 | OrganiseWorker (`Share`), actor (`Peer`) -> monitoring broadcast (API `/ws` clients, Electrum tip watcher) | 256 | `broadcast` send, never blocks; a receiver that falls behind gets `Lagged` and skips ahead |
 
@@ -101,8 +101,9 @@ Where a cycle is unavoidable, at least one edge in it is non-blocking:
 
 - `swarm_tx` <-> actor: the actor never awaits; it drains `swarm_tx` and
   hands inbound work out with `try_send`.
-- Validation <-> Organise: validation awaits `organise_tx`; organise reaches
-  validation only through `try_send`.
+- Validation <-> Organise uses `select!` to receive results while reserving a
+  slot for a stored candidate. A full validation channel cannot prevent a
+  parent result from reaching organise.
 
 **Validation permits.** A validation task holds its semaphore permit until it
 finishes, including the broadcast send on `swarm_tx`. The permit therefore also
