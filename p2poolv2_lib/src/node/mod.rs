@@ -502,7 +502,7 @@ impl Node {
 
                 match self
                     .connection_tracker
-                    .handle_established(peer_id, &endpoint)
+                    .handle_established(connection_id, peer_id, &endpoint)
                 {
                     ConnectionAction::Block => {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
@@ -555,7 +555,7 @@ impl Node {
             } => {
                 self.connection_tracker.clear_ping_failures(connection_id);
                 self.connection_tracker
-                    .handle_closed(&peer_id, num_established);
+                    .handle_closed(connection_id, &peer_id, num_established);
                 let close_cause = connection_close_cause(cause.as_ref());
                 if num_established > 0 {
                     info!(
@@ -1419,7 +1419,8 @@ mod tests {
             role_override: Endpoint::Dialer,
             port_use: PortUse::New,
         };
-        node.connection_tracker.handle_established(peer, &endpoint);
+        node.connection_tracker
+            .handle_established(connection, peer, &endpoint);
         node.connection_tracker
             .record_round_trip_time(&peer, Duration::from_millis(32));
         let peer_infos = node.connection_tracker.get_peer_infos();
