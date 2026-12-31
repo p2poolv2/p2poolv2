@@ -1686,7 +1686,7 @@ We used tags like hydrapool.v0.x.0 and we didn't keep a changelog.
 [v0.13.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.12.0...v0.13.0
 [v0.12.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.11.2...v0.12.0
 [v0.11.2]: https://github.com/p2poolv2/p2poolv2/compare/v0.11.0...v0.11.2
-[v0.11.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.10.15...v0.11.0
+[v0.11.0]: https://github.com/p2poolv2/p2poolv2/compare/v0.10.16...v0.11.0
 [v0.10.16]: https://github.com/p2poolv2/p2poolv2/compare/v0.10.15...v0.10.16
 [v0.10.15]: https://github.com/p2poolv2/p2poolv2/compare/v0.10.14...v0.10.15
 [v0.10.14]: https://github.com/p2poolv2/p2poolv2/compare/v0.10.13...v0.10.14
