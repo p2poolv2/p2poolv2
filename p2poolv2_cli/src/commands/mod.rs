@@ -191,6 +191,7 @@ pub enum PeersCommands {
 /// Reject argument combinations clap cannot express. DOT output reads
 /// the local database, so --dot requires --db-path. A clap `requires`
 /// does not see a global --db-path given before the subcommand.
+/// Offline queries have no server to reject --num 0, so check it here.
 fn validate(cli: &Cli) -> Result<(), &'static str> {
     match &cli.command {
         Some(
@@ -198,6 +199,11 @@ fn validate(cli: &Cli) -> Result<(), &'static str> {
             | Commands::Candidates { dot: true, .. }
             | Commands::Dag { dot: true, .. },
         ) if cli.db_path.is_none() => Err("--dot requires --db-path"),
+        Some(
+            Commands::Shares { num: 0, .. }
+            | Commands::Candidates { num: 0, .. }
+            | Commands::Dag { num: 0, .. },
+        ) if cli.db_path.is_some() => Err("--num must be at least 1"),
         _ => Ok(()),
     }
 }
@@ -406,5 +412,48 @@ mod tests {
             .unwrap();
         assert_eq!(cli.db_path.as_deref(), Some("/store"));
         assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn offline_shares_rejects_zero_num() {
+        let cli = Cli::try_parse_from([
+            "p2poolv2_cli",
+            "--db-path",
+            "/store",
+            "shares",
+            "--num",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(validate(&cli), Err("--num must be at least 1"));
+    }
+
+    #[test]
+    fn offline_candidates_rejects_zero_num() {
+        let cli = Cli::try_parse_from([
+            "p2poolv2_cli",
+            "candidates",
+            "--num",
+            "0",
+            "--db-path",
+            "/store",
+        ])
+        .unwrap();
+        assert_eq!(validate(&cli), Err("--num must be at least 1"));
+    }
+
+    #[test]
+    fn offline_dag_rejects_zero_num() {
+        let cli = Cli::try_parse_from([
+            "p2poolv2_cli",
+            "--db-path",
+            "/store",
+            "dag",
+            "--dot",
+            "--num",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(validate(&cli), Err("--num must be at least 1"));
     }
 }
