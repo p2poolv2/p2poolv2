@@ -10,6 +10,7 @@ mod dns_seeds;
 pub mod emission_worker;
 pub mod organise_worker;
 pub mod p2p_health;
+mod peer_address_book;
 pub mod peer_reconnector;
 pub mod request_response_handler;
 pub mod request_sender;
@@ -59,7 +60,7 @@ use std::error::Error;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -100,6 +101,7 @@ pub enum SwarmSend<C> {
 
 use connection_tracker::{BlockedIps, ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
 use dial_filter::DialFilter;
+use peer_address_book::{DisconnectReason, PeerAddressBook};
 
 /// Close a connection after this long with no streams in use and no protocol
 /// asking to keep it alive.
@@ -178,6 +180,7 @@ where
 
 /// Node is the main struct that represents the node
 struct Node {
+    peer_address_book: PeerAddressBook,
     swarm: Swarm<P2PoolBehaviour>,
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     swarm_rx: mpsc::Receiver<SwarmSend<ResponseChannel<Message>>>,
@@ -350,6 +353,7 @@ impl Node {
         let peer_reconnector = peer_reconnector::PeerReconnector::new(&config.network.dial_peers);
 
         let mut node = Self {
+            peer_address_book: PeerAddressBook::default(),
             swarm,
             swarm_tx,
             swarm_rx,
@@ -500,10 +504,14 @@ impl Node {
                 self.peer_reconnector
                     .record_connection_established(connection_id);
 
-                match self
+                let action = self
                     .connection_tracker
-                    .handle_established(peer_id, &endpoint)
-                {
+                    .handle_established(peer_id, &endpoint);
+                if let ConnectionAction::Accept(info) = &action {
+                    self.peer_address_book
+                        .connected(connection_id, info.ip, info.connected_at);
+                }
+                match action {
                     ConnectionAction::Block => {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
                         return Ok(());
@@ -557,6 +565,8 @@ impl Node {
                 self.connection_tracker
                     .handle_closed(&peer_id, num_established);
                 let close_cause = connection_close_cause(cause.as_ref());
+                self.peer_address_book
+                    .closed(connection_id, close_cause, Instant::now());
                 if num_established > 0 {
                     info!(
                         "Closed connection {connection_id} to peer {peer_id} ({close_cause}), {num_established} still open"
@@ -765,11 +775,11 @@ impl Node {
 /// which side initiated an active close. Only the I/O error kind is reported,
 /// so peer addresses that some transports put in error messages never reach
 /// the log.
-fn connection_close_cause(cause: Option<&ConnectionError>) -> String {
+fn connection_close_cause(cause: Option<&ConnectionError>) -> DisconnectReason {
     match cause {
-        None => "active close".to_string(),
-        Some(ConnectionError::KeepAliveTimeout) => "keep-alive timeout".to_string(),
-        Some(ConnectionError::IO(io_error)) => format!("I/O error: {:?}", io_error.kind()),
+        None => DisconnectReason::Active,
+        Some(ConnectionError::KeepAliveTimeout) => DisconnectReason::KeepAliveTimeout,
+        Some(ConnectionError::IO(io_error)) => DisconnectReason::Io(io_error.kind()),
     }
 }
 
@@ -1494,13 +1504,13 @@ mod tests {
 
     #[test]
     fn test_connection_close_cause_reports_active_close() {
-        assert_eq!(connection_close_cause(None), "active close");
+        assert_eq!(connection_close_cause(None).to_string(), "active close");
     }
 
     #[test]
     fn test_connection_close_cause_reports_keep_alive_timeout() {
         assert_eq!(
-            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)),
+            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)).to_string(),
             "keep-alive timeout"
         );
     }
@@ -1513,7 +1523,7 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             "reset by /onion3/exampleonionaddress:56886",
         ));
-        let cause = connection_close_cause(Some(&error));
+        let cause = connection_close_cause(Some(&error)).to_string();
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));
