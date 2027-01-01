@@ -84,3 +84,36 @@ jobs:
         with:
           name: fuzz-crash-${{ matrix.fuzz_target }}
           path: p2poolv2_lib/fuzz/artifacts/${{ matrix.fuzz_target }}/
+
+      - name: Promote crash inputs into the corpus
+        if: failure()
+        working-directory: ${{ runner.temp }}/corpora
+        run: |
+          set -euo pipefail
+          artifacts="p2poolv2_lib/fuzz/artifacts/${{ matrix.fuzz_target }}"
+          target_dir="crashes/${{ matrix.fuzz_target }}"
+          mkdir -p "$target_dir"
+
+          found=0
+          if [ -d "$GITHUB_WORKSPACE/$artifacts" ]; then
+            for f in "$GITHUB_WORKSPACE/$artifacts"/*; do
+              [ -f "$f" ] || continue
+              cp "$f" "$target_dir/$(basename "$f")"
+              found=$((found + 1))
+            done
+          fi
+
+          if [ "$found" -eq 0 ]; then
+            echo "No crash inputs to promote (failure was not a fuzzer crash)."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "$target_dir"
+          if git diff --cached --quiet; then
+            echo "Crash inputs already present in corpus; nothing to commit."
+            exit 0
+          fi
+          git commit -m "Nightly fuzz: promote $found crash input(s) for ${{ matrix.fuzz_target }}"
+          git push
