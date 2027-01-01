@@ -241,6 +241,7 @@ current block.
 | Metric | Type | Source |
 |---|---|---|
 | `p2p_connected_peers` | gauge | live read of node connection tracker |
+| `p2p_outbound_peers` | gauge | distinct peers with at least one open outbound connection, including configured peers |
 | `p2p_connections_total` | counter | node connection tracker |
 | `p2p_ping_failures_total` | counter | node connection tracker |
 | `p2p_connections_closed_unresponsive_total` | counter | node connection tracker |
