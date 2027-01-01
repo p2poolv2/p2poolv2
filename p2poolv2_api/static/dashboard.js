@@ -141,6 +141,7 @@ function dashboard() {
                 );
                 this.authenticated = true;
                 this.password = "";
+                this.sharesPage = 0;
                 this.fetchShares();
                 this.startFoundBlocksRefresh();
                 this.connectWebSocket();
