@@ -24,6 +24,7 @@ use crate::stratum::tls::{
     CERTIFICATE_RELOAD_INTERVAL, StratumTlsConfig, TLS_HANDSHAKE_TIMEOUT, build_tls_acceptor,
     complete_handshake, spawn_certificate_reloader,
 };
+use crate::stratum::work::error::WorkError;
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
 use crate::stratum::work::tracker::JobTracker;
 use crate::utils::tcp_listener::TcpListenerSet;
@@ -743,6 +744,33 @@ where
     result
 }
 
+/// Build the notify of a prepared template for one session, which remembers
+/// the difficulty the job is sent with.
+fn build_session_notify<D: DifficultyAdjusterTrait>(
+    prepared: &PreparedNotifyParams,
+    session: &mut Session<D>,
+    ctx: &StratumContext,
+) -> Result<String, WorkError> {
+    session.record_job_difficulty(ctx.tracker_handle.get_latest_job_id());
+    // In Hydrapool mode pass None as commitment address as we don't
+    // need it.
+    let is_hydrapool = ctx.mode == PoolMode::Hydrapool;
+    let (commitment_address, share_address) = if is_hydrapool {
+        (None, None)
+    } else {
+        (
+            session.parsed_address.as_ref(),
+            session.miner_address.as_ref(),
+        )
+    };
+    build_notify_from_prepared(
+        prepared,
+        commitment_address,
+        share_address,
+        &ctx.tracker_handle,
+    )
+}
+
 /// Serves one session until its connection ends. Reads lines from the
 /// connection, processes them, and sends responses back to the client.
 ///
@@ -781,10 +809,6 @@ where
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     monitor.tick().await;
 
-    // In Hydrapool mode pass None as commitment address as we don't
-    // need it.
-    let is_hydrapool = ctx.mode == PoolMode::Hydrapool;
-
     // Process each line as it arrives
     loop {
         // After authorization, send the first notify from the current template
@@ -793,20 +817,7 @@ where
             // Clone inside a block to ensure the watch Ref guard is dropped before await
             let prepared_template = { template_rx.borrow_and_update().clone() };
             if let Some(prepared) = prepared_template {
-                let (commitment_address, share_address) = if is_hydrapool {
-                    (None, None)
-                } else {
-                    (
-                        session.parsed_address.as_ref(),
-                        session.miner_address.as_ref(),
-                    )
-                };
-                match build_notify_from_prepared(
-                    &prepared,
-                    commitment_address,
-                    share_address,
-                    &ctx.tracker_handle,
-                ) {
+                match build_session_notify(&prepared, session, ctx) {
                     Ok(notify_json) => {
                         debug!("Tx {addr} first notify after authorize {notify_json:?}");
                         if let Err(e) = write_line(&mut writer, &notify_json).await {
@@ -846,12 +857,7 @@ where
                 if session.username.is_none() {
                     // Not yet authorized, skip building notify
                 } else if let Some(prepared) = prepared_template {
-                    let (commitment_address, share_address) = if is_hydrapool {
-                        (None, None)
-                    } else {
-                        (session.parsed_address.as_ref(), session.miner_address.as_ref())
-                    };
-                    match build_notify_from_prepared(&prepared, commitment_address, share_address, &ctx.tracker_handle) {
+                    match build_session_notify(&prepared, session, ctx) {
                         Ok(notify_json) => {
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = write_line(&mut writer, &notify_json).await {
@@ -2422,6 +2428,57 @@ mod stratum_server_tests {
                 .expect("PreparedNotifyParamsBuilder::build should succeed");
 
         Arc::new(prepared)
+    }
+
+    #[tokio::test]
+    async fn test_session_jobs_keep_the_difficulty_they_were_sent_with() {
+        let (_mock_rpc_server, bitcoinrpc_config) = setup_mock_bitcoin_rpc().await;
+        let (emissions_tx, _emissions_rx) = mpsc::channel(10);
+        let (pplns_shares_tx, _pplns_shares_rx) = mpsc::channel(10);
+        let stats_dir = tempfile::tempdir().unwrap();
+        let metrics_handle = metrics::start_metrics(stats_dir.path().to_str().unwrap().to_string())
+            .await
+            .unwrap();
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let ctx = StratumContext {
+            tracker_handle: start_tracker_actor(),
+            bitcoindrpc_client: BitcoindRpcClient::new(
+                &bitcoinrpc_config.url,
+                &bitcoinrpc_config.username,
+                &bitcoinrpc_config.password,
+            )
+            .unwrap(),
+            metrics: metrics_handle,
+            start_difficulty: 25,
+            minimum_difficulty: 1,
+            maximum_difficulty: None,
+            ignore_difficulty: false,
+            validate_addresses: true,
+            emissions_tx,
+            pplns_shares_tx,
+            network: bitcoin::network::Network::Signet,
+            chain_store_handle,
+            mode: PoolMode::Hydrapool,
+            miner_address: None,
+        };
+        let prepared = create_test_prepared_notify();
+        let mut session = Session::<DifficultyAdjuster>::new(25, 1, None, DEFAULT_VERSION_MASK);
+        let mut other_session =
+            Session::<DifficultyAdjuster>::new(1, 1, None, DEFAULT_VERSION_MASK);
+
+        build_session_notify(&prepared, &mut session, &ctx).unwrap();
+        let job_at_25 = ctx.tracker_handle.get_latest_job_id();
+        session.difficulty_adjuster.set_current_difficulty(50);
+        build_session_notify(&prepared, &mut session, &ctx).unwrap();
+        let job_at_50 = ctx.tracker_handle.get_latest_job_id();
+        build_session_notify(&prepared, &mut other_session, &ctx).unwrap();
+        let other_session_job = ctx.tracker_handle.get_latest_job_id();
+        session.difficulty_adjuster.set_current_difficulty(100);
+
+        assert_eq!(session.share_difficulty(job_at_25), 25);
+        assert_eq!(session.share_difficulty(job_at_50), 50);
+        //* The other session's job was sent at 1, which must not apply here.
+        assert_eq!(session.share_difficulty(other_session_job), 50);
     }
 
     /// Test that the first notify is sent after authorization when a template

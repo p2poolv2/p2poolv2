@@ -289,8 +289,8 @@ outside the worker, by the direct `organise_header` calls described above.
 - Hydrapool mode only; hydrapool shares never become an `Emission`
 - Spawned by `build_node`, independent of NodeActor
 - `handle_submit` queues a `SimplePplnsShare` only when its hash meets the
-  session difficulty it is credited at; `ignore_difficulty` does not bypass
-  this
+  difficulty it is credited at, the lower of the one its job was sent with
+  and the session difficulty; `ignore_difficulty` does not bypass this
 - Stores each share via `ChainStoreHandle::add_pplns_share()`; a failed write
   is logged and the worker continues
 - Stops when the stratum server drops its senders on shutdown
