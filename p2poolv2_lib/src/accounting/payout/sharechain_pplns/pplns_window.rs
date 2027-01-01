@@ -16,6 +16,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
 use crate::shares::share_block::ShareHeader;
+use crate::store::writer::StoreError;
 use bitcoin::Address;
 use bitcoin::BlockHash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -269,6 +270,7 @@ enum WindowStopReason {
 }
 
 /// A cached uncle entry with only the fields needed for payout.
+#[derive(Clone)]
 struct UncleEntry {
     /// Internal key mapping the miner address in AddressKeys.
     internal_key: usize,
@@ -280,6 +282,18 @@ struct UncleEntry {
 /// confirmed ancestor (newest-to-oldest), paired with that ancestor's index
 /// in `confirmed_entries`.
 type CandidateWalk = (Vec<(BlockHash, ShareHeader)>, usize);
+
+/// The confirmed height index and the batch did not describe the same chain.
+/// Only these failures warrant another snapshot of the tip and range.
+#[derive(Debug, thiserror::Error)]
+enum InconsistentRange {
+    #[error("Incomplete confirmed PPLNS history, missing height {missing} in {from}..={to}")]
+    Gap { missing: u32, from: u32, to: u32 },
+    #[error("Confirmed PPLNS tip changed at height {0}")]
+    TipChanged(u32),
+    #[error("Confirmed PPLNS branch changed below height {0}")]
+    BranchChanged(u32),
+}
 
 /// Why a payout distribution could not be produced.
 ///
@@ -558,6 +572,7 @@ impl PplnsWindow {
 
     /// Convert collected candidate headers into ConfirmedEntry values
     /// by resolving their difficulty and uncle data from the store.
+    /// A missing uncle is a read failure so the caller can retry.
     fn build_entries_from_headers(
         &mut self,
         candidate_headers: &[(BlockHash, ShareHeader)],
@@ -570,21 +585,18 @@ impl PplnsWindow {
         let uncle_lookup_table =
             self.build_uncle_entry_lookup_table(chain_store_handle, &all_uncle_hashes)?;
 
-        let entries = candidate_headers
-            .iter()
-            .map(|(blockhash, header)| {
-                let difficulty = header.get_difficulty(self.network);
-                let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
-                self.build_confirmed_entry(
-                    *blockhash,
-                    0,
-                    header.miner_bitcoin_address.clone(),
-                    difficulty,
-                    uncle_entries,
-                )
-            })
-            .collect();
-
+        let mut entries = Vec::with_capacity(candidate_headers.len());
+        for (blockhash, header) in candidate_headers {
+            let difficulty = header.get_difficulty(self.network);
+            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table)?;
+            entries.push(self.build_confirmed_entry(
+                *blockhash,
+                0,
+                header.miner_bitcoin_address.clone(),
+                difficulty,
+                uncle_entries,
+            ));
+        }
         Ok(entries)
     }
 
@@ -728,8 +740,20 @@ impl PplnsWindow {
     /// handles reorgs by removing only the divergent entries and loading
     /// the new fork, and evicts entries beyond `cache_capacity`.
     ///
+    /// Retry a gap or a changed branch once, rechecking the tip and fork point.
     /// Returns Ok(true) if the cache was updated, Ok(false) if no changes.
     pub fn update(
+        &mut self,
+        chain_store_handle: &ChainStoreHandle,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        match self.update_once(chain_store_handle) {
+            Err(error) if error.is::<InconsistentRange>() => self.update_once(chain_store_handle),
+            result => result,
+        }
+    }
+
+    /// Read the current tip and derive the range from this attempt's fork point.
+    fn update_once(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -749,14 +773,24 @@ impl PplnsWindow {
                 self.is_simple_extension(cached_height, tip_height, chain_store_handle)?;
 
             if is_simple_extension {
-                self.load_range(chain_store_handle, cached_height + 1, tip_height)?;
+                self.load_range(
+                    chain_store_handle,
+                    cached_height + 1,
+                    tip_height,
+                    tip_blockhash,
+                )?;
             } else {
-                self.handle_reorg(chain_store_handle, tip_height)?;
+                self.handle_reorg(chain_store_handle, tip_height, tip_blockhash)?;
             }
         } else {
             // no cached top height, first load
             let estimated_min_height = tip_height.saturating_sub(self.cache_capacity() as u32);
-            self.load_range(chain_store_handle, estimated_min_height, tip_height)?;
+            self.load_range(
+                chain_store_handle,
+                estimated_min_height,
+                tip_height,
+                tip_blockhash,
+            )?;
         }
 
         self.evict_overflow();
@@ -791,23 +825,37 @@ impl PplnsWindow {
 
     /// Handle a reorg by finding the fork point and doing targeted removal
     /// and reload. Falls back to full invalidation for deep reorgs.
+    /// Keep the cached tip at the fork if the new branch cannot be read.
     fn handle_reorg(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
         tip_height: u32,
+        tip_blockhash: BlockHash,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         match self.find_fork_height(chain_store_handle)? {
             Some(fork_height) => {
                 debug!("Reorg detected in PPLNS window, rolling back to fork height {fork_height}");
                 self.remove_entries_above_height(fork_height);
                 self.cached_top_height = Some(fork_height);
-                self.load_range(chain_store_handle, fork_height + 1, tip_height)?;
+                self.cached_tip_blockhash =
+                    self.confirmed_entries.front().map(|entry| entry.blockhash);
+                self.load_range(
+                    chain_store_handle,
+                    fork_height + 1,
+                    tip_height,
+                    tip_blockhash,
+                )?;
             }
             None => {
                 debug!("Deep reorg detected in PPLNS window, full cache invalidation");
                 self.invalidate();
                 let estimated_min_height = tip_height.saturating_sub(self.cache_capacity() as u32);
-                self.load_range(chain_store_handle, estimated_min_height, tip_height)?;
+                self.load_range(
+                    chain_store_handle,
+                    estimated_min_height,
+                    tip_height,
+                    tip_blockhash,
+                )?;
             }
         }
         Ok(())
@@ -862,19 +910,48 @@ impl PplnsWindow {
     ///
     /// Fetches headers from the chain store, resolves uncle data and builds
     /// confirmed entries. New entries are prepended (newest at front).
+    /// Refuse gaps before they can move a payee into or out of the window.
+    /// Refuse an incomplete uncle batch before adding any entries.
+    /// Retry a short read once before the notifier sees an error.
     fn load_range(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
         from_height: u32,
         to_height: u32,
+        tip_blockhash: BlockHash,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        //* Check the whole range fits between the cached parent and the observed tip.
         let confirmed_headers =
             chain_store_handle.get_confirmed_headers_in_range(from_height, to_height)?;
-
-        if confirmed_headers.is_empty() {
-            return Ok(());
+        let required = (u64::from(to_height) + 1).saturating_sub(u64::from(from_height));
+        if u64::try_from(confirmed_headers.len())? < required {
+            let mut heights = confirmed_headers.iter().map(|entry| entry.height);
+            if let Some(missing) = (from_height..=to_height)
+                .rev()
+                .find(|height| heights.next() != Some(*height))
+            {
+                return Err(InconsistentRange::Gap {
+                    missing,
+                    from: from_height,
+                    to: to_height,
+                }
+                .into());
+            }
+        }
+        let newest = confirmed_headers
+            .first()
+            .map(|entry| entry.blockhash)
+            .or(self.cached_tip_blockhash);
+        if newest != Some(tip_blockhash) {
+            return Err(InconsistentRange::TipChanged(to_height).into());
+        }
+        if let (Some(oldest), Some(parent)) = (confirmed_headers.last(), self.cached_tip_blockhash)
+            && oldest.header.prev_share_blockhash != parent
+        {
+            return Err(InconsistentRange::BranchChanged(from_height).into());
         }
 
+        //* Resolve all uncle rewards before adding any shares to the window.
         let all_uncle_hashes = collect_unique_uncle_hashes(&confirmed_headers);
         let uncle_lookup_table =
             self.build_uncle_entry_lookup_table(chain_store_handle, &all_uncle_hashes)?;
@@ -888,7 +965,7 @@ impl PplnsWindow {
         } in confirmed_headers.into_iter().rev()
         {
             let difficulty = header.get_difficulty(self.network);
-            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
+            let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table)?;
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
@@ -963,7 +1040,9 @@ impl PplnsWindow {
 
     /// Build uncle entries and return a hashmap of uncle block hash
     /// -> uncle entry.
-    /// The uncle headers are queried in a batch header query.
+    /// The store omits missing headers from a batch. Check the batch before
+    /// caching anything so a retry cannot duplicate a partly loaded range.
+    /// Retry an incomplete batch once on both confirmed and candidate paths.
     fn build_uncle_entry_lookup_table(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -973,7 +1052,19 @@ impl PplnsWindow {
             return Ok(HashMap::new());
         }
 
-        let uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
+        let mut uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
+        if uncle_headers.len() < uncle_hashes.len() {
+            drop(uncle_headers);
+            uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
+        }
+        if uncle_headers.len() != uncle_hashes.len() {
+            return Err(StoreError::NotFound(format!(
+                "PPLNS window needed {} uncle headers, got {}",
+                uncle_hashes.len(),
+                uncle_headers.len()
+            ))
+            .into());
+        }
         let mut uncle_lookup = HashMap::with_capacity(uncle_headers.len());
         for (blockhash, header) in uncle_headers {
             let difficulty = header.get_difficulty(self.network);
@@ -1001,23 +1092,19 @@ fn collect_unique_uncle_hashes(confirmed_headers: &[ConfirmedHeaderResult]) -> V
     all_uncle_hashes
 }
 
-/// Resolve uncle hashes into UncleEntry values using a pre-built lookup table.
+/// Resolve every referenced uncle so the payout includes its full weight.
 fn resolve_uncle_entries(
     uncle_hashes: &[BlockHash],
     uncle_lookup: &HashMap<BlockHash, UncleEntry>,
-) -> Vec<UncleEntry> {
+) -> Result<Vec<UncleEntry>, StoreError> {
     let mut entries = Vec::with_capacity(uncle_hashes.len());
     for uncle_hash in uncle_hashes {
-        if let Some(uncle_entry) = uncle_lookup.get(uncle_hash) {
-            entries.push(UncleEntry {
-                difficulty: uncle_entry.difficulty,
-                internal_key: uncle_entry.internal_key,
-            });
-        } else {
-            tracing::warn!("Uncle header not found for {uncle_hash}, skipping");
-        }
+        let uncle = uncle_lookup
+            .get(uncle_hash)
+            .ok_or_else(|| StoreError::NotFound(format!("PPLNS uncle header {uncle_hash}")))?;
+        entries.push(uncle.clone());
     }
-    entries
+    Ok(entries)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1196,6 +1283,118 @@ mod tests {
         // Reverse to newest-to-oldest
         headers.reverse();
         (headers, tip_hash)
+    }
+
+    #[test]
+    fn short_confirmed_read_recovers_in_the_same_update() {
+        let (headers, tip_hash) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let mut incomplete = headers.clone();
+        let missing = incomplete.remove(1);
+
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(incomplete));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(headers));
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        assert!(window.update(&store).unwrap());
+        assert_eq!(window.confirmed_entries.len(), 3);
+        let distribution = window
+            .get_distribution_from_start_hash(tip_hash, &store)
+            .unwrap();
+        assert_eq!(distribution.len(), 3);
+        assert!(distribution.contains_key(&missing.header.miner_bitcoin_address));
+    }
+
+    #[test]
+    fn persistent_gap_reports_the_missing_height_without_caching_the_batch() {
+        let (mut headers, tip_hash) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        headers.remove(1);
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .withf(|from, to| *from == 0 && *to == 2)
+            .times(2)
+            .returning(move |_, _| Ok(headers.clone()));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let error = window.update(&store).unwrap_err();
+        assert!(error.to_string().contains("missing height 1"), "{error}");
+        assert!(window.is_empty());
+        assert_eq!(window.cached_tip_blockhash, None);
+        assert_eq!(window.cached_top_height, None);
+    }
+
+    #[test]
+    fn reorg_during_confirmed_read_refreshes_tip_and_range_together() {
+        let (headers, replacement) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let original = build_test_header(&headers[1].blockhash.to_string(), PUBKEY_4G, 2);
+        let original_tip = original.block_hash();
+        let replacement_miner = headers[0].header.miner_bitcoin_address.clone();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_chain_tip()
+            .times(1)
+            .return_once(move || Ok(original_tip));
+        store
+            .expect_get_chain_tip()
+            .times(1)
+            .return_once(move || Ok(replacement));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .withf(|from, to| *from == 0 && *to == 2)
+            .times(2)
+            .returning(move |_, _| Ok(headers.clone()));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        assert!(window.update(&store).unwrap());
+        assert_eq!(window.cached_tip_blockhash, Some(replacement));
+        assert_eq!(window.confirmed_entries.len(), 3);
+        let distribution = window
+            .get_distribution_from_start_hash(replacement, &store)
+            .unwrap();
+        assert!(distribution.contains_key(&replacement_miner));
+        assert!(!distribution.contains_key(&original.miner_bitcoin_address));
+    }
+
+    #[test]
+    fn retry_cannot_cache_a_different_fork_under_the_original_tip() {
+        let (original, tip_hash) = build_test_chain(2, &[PUBKEY_G]);
+        let (replacement, _) = build_test_chain(2, &[PUBKEY_2G]);
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(1)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(vec![original[0].clone()]));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| Ok(replacement));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let error = window.update(&store).unwrap_err();
+        assert!(error.to_string().contains("tip changed"), "{error}");
+        assert!(window.is_empty());
+        assert_eq!(window.cached_tip_blockhash, None);
     }
 
     #[test]
@@ -1639,6 +1838,80 @@ mod tests {
         });
         let result = window.get_distribution_from_start_hash(unknown_hash, &mock_store);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_missing_confirmed_uncle_leaves_the_batch_uncached_for_retry() {
+        let (mut headers, _) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let uncle = build_test_header(&headers[2].blockhash.to_string(), PUBKEY_4G, 2);
+        let uncle_hash = uncle.block_hash();
+        let uncle_miner = uncle.miner_bitcoin_address.clone();
+        let uncle_weight = uncle.get_difficulty(TEST_NETWORK) * UNCLE_SCALED_WEIGHT;
+        headers[0].header.uncles.push(uncle_hash);
+        let tip_hash = headers[0].header.block_hash();
+        headers[0].blockhash = tip_hash;
+
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_share_headers()
+            .times(2)
+            .returning(|_| Ok(Vec::new()));
+        store
+            .expect_get_share_headers()
+            .times(1)
+            .return_once(move |_| Ok(vec![(uncle_hash, uncle)]));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let error = window.update(&store).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::NotFound(_))
+        ));
+        assert!(window.is_empty());
+        assert_eq!(window.cached_tip_blockhash, None);
+
+        assert!(window.update(&store).unwrap());
+        let distribution = window
+            .get_distribution_from_start_hash(tip_hash, &store)
+            .unwrap();
+        assert_eq!(distribution[&uncle_miner], uncle_weight);
+    }
+
+    #[test]
+    fn test_partial_candidate_uncle_batch_is_a_retryable_read_failure() {
+        let genesis_hash = BlockHash::all_zeros().to_string();
+        let parent = build_test_header(&genesis_hash, PUBKEY_G, 2);
+        let first = build_test_header(&genesis_hash, PUBKEY_2G, 2);
+        let second = build_test_header(&genesis_hash, PUBKEY_3G, 2);
+        let candidate = build_test_header_with_uncles(
+            &parent.block_hash().to_string(),
+            PUBKEY_4G,
+            2,
+            vec![first.block_hash(), second.block_hash()],
+        );
+        let candidate_hash = candidate.block_hash();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_share_header()
+            .return_once(move |_| Ok(candidate));
+        store
+            .expect_get_share_headers()
+            .times(2)
+            .returning(move |_| Ok(vec![(first.block_hash(), first.clone())]));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let confirmed = entry_from_header(&mut window, &parent, 0);
+        window.confirmed_entries.push_back(confirmed);
+
+        let result = window.get_distribution_from_start_hash(candidate_hash, &store);
+        assert!(matches!(result, Err(WindowError::ReadFailure(_))));
     }
 
     #[test]
