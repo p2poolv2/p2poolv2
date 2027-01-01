@@ -51,8 +51,19 @@ pub struct Session<D: DifficultyAdjusterTrait> {
     pub worker_id: Option<u64>,
     /// Difficulty adjuster for the session
     pub difficulty_adjuster: D,
-    /// version_mask used in this session, defaults to one provided from config
-    pub version_mask: i32,
+    /// Effective version mask for this session: the BIP 310 intersection of
+    /// `configured_version_mask` and the miner's offer, recomputed on every
+    /// accepted `mining.configure`. Starts equal to the configured mask; a
+    /// declined offer leaves it unchanged. Submit validation composes
+    /// `nVersion` with this mask.
+    pub version_mask: u32,
+    /// Operator-configured server mask from `[stratum] version_mask`. Server
+    /// side of the BIP 310 intersection; never changes for the session.
+    pub configured_version_mask: u32,
+    /// True only after a successful version-rolling `mining.configure`.
+    /// A declined configure leaves this flag and `version_mask`
+    /// unchanged, including after an earlier successful negotiation.
+    pub version_rolling_active: bool,
     /// Difficulty suggested by the client
     pub suggested_difficulty: Option<u64>,
     /// True when the miner set its difficulty with `d=` or `th=` in the
@@ -72,11 +83,15 @@ pub struct Session<D: DifficultyAdjusterTrait> {
 
 impl<D: DifficultyAdjusterTrait> Session<D> {
     /// Creates a new session with the given minimum difficulty.
+    ///
+    /// `version_mask` seeds both the effective `version_mask` and the
+    /// immutable `configured_version_mask`. `version_rolling_active`
+    /// starts false and becomes true only after a successful negotiation.
     pub fn new(
         start_difficulty: u64,
         minimum_difficulty: u64,
         maximum_difficulty: Option<u64>,
-        version_mask: i32,
+        version_mask: u32,
     ) -> Self {
         let id = Session::<D>::generate_id();
         let enonce1 = id.to_le();
@@ -97,6 +112,8 @@ impl<D: DifficultyAdjusterTrait> Session<D> {
             worker_id: None,
             difficulty_adjuster: D::new(start_difficulty, minimum_difficulty, maximum_difficulty),
             version_mask,
+            configured_version_mask: version_mask,
+            version_rolling_active: false,
             suggested_difficulty: None,
             difficulty_from_password: false,
             connected_at: now,
@@ -172,6 +189,9 @@ mod tests {
             )
         );
         assert!(!session.subscribed);
+        assert!(!session.version_rolling_active);
+        assert_eq!(session.version_mask, DEFAULT_VERSION_MASK);
+        assert_eq!(session.configured_version_mask, DEFAULT_VERSION_MASK);
     }
 
     #[test]

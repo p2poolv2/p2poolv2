@@ -59,25 +59,35 @@ fn check_enonce2_length(enonce2: &str) -> Result<(), Error> {
     }
 }
 
-/// Applies version mask received with submission, if the version_bits is compatible with version_mask from session
-/// If params don't include version_bits, it returns the original header version
+/// Composes the submitted version_bits into the header version with the
+/// session's version mask. Before activation, six-parameter submissions are
+/// masked without rejecting bits outside the mask; after activation, only
+/// `version_bits & ~mask == 0` submissions are accepted (BIP 310). If params
+/// don't include version_bits, it returns the original header version.
 fn apply_version_mask(
     header_version: i32,
-    version_mask: i32,
+    version_mask: u32,
+    version_rolling_active: bool,
     params: &[Option<String>],
 ) -> Result<i32, Error> {
     if params.len() > 5 {
         let version_bits_hex = params[5]
             .as_ref()
             .ok_or_else(|| Error::InvalidParams("Missing version bits".into()))?;
-        let bits = i32::from_be_bytes(
+        let bits = u32::from_be_bytes(
             hex::decode(version_bits_hex)
                 .map_err(|_| Error::InvalidParams("Failed to decode version bits hex".into()))?
                 .as_slice()
                 .try_into()
                 .map_err(|_| Error::InvalidParams("Invalid version bits length".into()))?,
         );
-        Ok((header_version & !version_mask) | (bits & version_mask))
+        if version_rolling_active && bits & !version_mask != 0 {
+            return Err(Error::InvalidParams(
+                "Version bits outside negotiated version mask".into(),
+            ));
+        }
+        let version = (header_version as u32 & !version_mask) | (bits & version_mask);
+        Ok(version as i32)
     } else {
         Ok(header_version)
     }
@@ -96,7 +106,8 @@ pub fn validate_bitcoin_difficulty(
     job: &JobDetails,
     submission: &SimpleRequest<'_>,
     enonce1_hex: &str,
-    version_mask: i32,
+    version_mask: u32,
+    version_rolling_active: bool,
 ) -> Result<ValidationResult, Error> {
     let compact_target = bitcoin::CompactTarget::from_unprefixed_hex(&job.blocktemplate.bits)
         .map_err(|_| Error::InvalidParams("Failed to parse compact target".into()))?;
@@ -125,7 +136,12 @@ pub fn validate_bitcoin_difficulty(
     let n_time =
         u32::from_str_radix(ntime_str, 16).map_err(|_| Error::InvalidParams("Bad nTime".into()))?;
 
-    let version = apply_version_mask(job.blocktemplate.version, version_mask, &submission.params)?;
+    let version = apply_version_mask(
+        job.blocktemplate.version,
+        version_mask,
+        version_rolling_active,
+        &submission.params,
+    )?;
 
     // build the block header from the block template and submission
     let header = Header {
@@ -212,5 +228,67 @@ mod tests {
     #[test]
     fn test_check_enonce2_length_rejects_long_enonce2() {
         assert!(check_enonce2_length("000000000000000000").is_err());
+    }
+}
+
+#[cfg(test)]
+mod apply_version_mask_tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_version_mask_legacy_masks_bits_outside_mask() {
+        let params = vec![
+            Some("worker".to_string()),
+            Some("job_id".to_string()),
+            Some("extranonce2".to_string()),
+            Some("ntime".to_string()),
+            Some("nonce".to_string()),
+            Some("20002001".to_string()),
+        ];
+
+        let result = apply_version_mask(0x20000000, 0x1fffe000, false, &params);
+
+        assert_eq!(result.unwrap(), 0x20002000);
+    }
+
+    #[test]
+    fn test_apply_version_mask_without_version_bits_returns_header_version() {
+        let params = vec![
+            Some("worker".to_string()),
+            Some("job_id".to_string()),
+            Some("extranonce2".to_string()),
+            Some("ntime".to_string()),
+            Some("nonce".to_string()),
+        ];
+
+        assert_eq!(
+            apply_version_mask(0x20000000, 0x1fffe000, false, &params).unwrap(),
+            0x20000000
+        );
+        assert_eq!(
+            apply_version_mask(0x20000000, 0x1fffe000, true, &params).unwrap(),
+            0x20000000
+        );
+    }
+
+    #[test]
+    fn test_apply_version_mask_rejects_bits_outside_mask_when_active() {
+        let params = vec![
+            Some("worker".to_string()),
+            Some("job_id".to_string()),
+            Some("extranonce2".to_string()),
+            Some("ntime".to_string()),
+            Some("nonce".to_string()),
+            Some("00000001".to_string()),
+        ];
+
+        let result = apply_version_mask(0x20000000, 0x1fffe000, true, &params);
+
+        match result {
+            Err(Error::InvalidParams(message)) => {
+                assert_eq!(message, "Version bits outside negotiated version mask")
+            }
+            other => panic!("Expected InvalidParams error, got {:?}", other),
+        }
     }
 }

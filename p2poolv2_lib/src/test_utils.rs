@@ -564,7 +564,7 @@ pub fn build_pool_job_submit(tracker: &JobTracker, enonce1_hex: &str) -> SimpleR
             )
         })
         .find(|submit| {
-            validate_bitcoin_difficulty(&job, submit, enonce1_hex, DEFAULT_VERSION_MASK)
+            validate_bitcoin_difficulty(&job, submit, enonce1_hex, DEFAULT_VERSION_MASK, false)
                 .is_ok_and(|result| pool_target.is_met_by(result.header.block_hash()))
         })
         .unwrap()
