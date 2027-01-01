@@ -10,6 +10,7 @@ mod dns_seeds;
 pub mod emission_worker;
 pub mod organise_worker;
 pub mod p2p_health;
+mod peer_address_book;
 pub mod peer_reconnector;
 pub mod request_response_handler;
 pub mod request_sender;
@@ -29,7 +30,7 @@ use crate::node::p2p_message_handlers::senders::build_handshake_message;
 use crate::node::request_response_handler::RequestResponseHandler;
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
 use crate::node::request_sender::RequestSender;
-use crate::node::response_worker::ResponseWorkerSender;
+use crate::node::response_worker::{ResponseSource, ResponseWorkerSender};
 use crate::node::validation_worker::ValidationSender;
 #[cfg(test)]
 #[mockall_double::double]
@@ -59,7 +60,7 @@ use std::error::Error;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -93,6 +94,8 @@ pub enum SwarmSend<C> {
     /// subsequent broadcasts of the same block are suppressed.
     BroadcastBlock(ShareBlock),
     Disconnect(PeerId),
+    /// Disconnect the peer that returned a consensus-invalid block.
+    DisconnectForInvalidBlock(ResponseSource),
     /// Dial an address once, without reconnect tracking. Used for
     /// addresses returned by DNS seeds.
     Dial(Multiaddr),
@@ -100,6 +103,7 @@ pub enum SwarmSend<C> {
 
 use connection_tracker::{BlockedIps, ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
 use dial_filter::DialFilter;
+use peer_address_book::{DisconnectReason, PeerAddressBook};
 
 /// Close a connection after this long with no streams in use and no protocol
 /// asking to keep it alive.
@@ -178,6 +182,7 @@ where
 
 /// Node is the main struct that represents the node
 struct Node {
+    peer_address_book: PeerAddressBook,
     swarm: Swarm<P2PoolBehaviour>,
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     swarm_rx: mpsc::Receiver<SwarmSend<ResponseChannel<Message>>>,
@@ -350,6 +355,7 @@ impl Node {
         let peer_reconnector = peer_reconnector::PeerReconnector::new(&config.network.dial_peers);
 
         let mut node = Self {
+            peer_address_book: PeerAddressBook::default(),
             swarm,
             swarm_tx,
             swarm_rx,
@@ -388,6 +394,19 @@ impl Node {
     #[allow(dead_code)]
     pub fn connected_peers(&self) -> Vec<libp2p::PeerId> {
         self.swarm.connected_peers().cloned().collect()
+    }
+
+    /// Close every link to the peer if it has stayed connected since the
+    /// response. Only the responding link supplies an address for history.
+    fn disconnect_for_invalid_block(&mut self, source: ResponseSource) {
+        if self
+            .connection_tracker
+            .connected_since(&source.peer, source.received_at)
+            && self.swarm.disconnect_peer_id(source.peer).is_ok()
+        {
+            self.peer_address_book
+                .record_invalid_block_disconnect(source.connection_id, Instant::now());
+        }
     }
 
     #[allow(dead_code)]
@@ -500,10 +519,14 @@ impl Node {
                 self.peer_reconnector
                     .record_connection_established(connection_id);
 
-                match self
+                let action = self
                     .connection_tracker
-                    .handle_established(peer_id, &endpoint)
-                {
+                    .handle_established(peer_id, &endpoint);
+                if let ConnectionAction::Accept(info) = &action {
+                    self.peer_address_book
+                        .connected(connection_id, info.ip, info.connected_at);
+                }
+                match action {
                     ConnectionAction::Block => {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
                         return Ok(());
@@ -557,6 +580,8 @@ impl Node {
                 self.connection_tracker
                     .handle_closed(&peer_id, num_established);
                 let close_cause = connection_close_cause(cause.as_ref());
+                self.peer_address_book
+                    .closed(connection_id, close_cause, Instant::now());
                 if num_established > 0 {
                     info!(
                         "Closed connection {connection_id} to peer {peer_id} ({close_cause}), {num_established} still open"
@@ -765,11 +790,11 @@ impl Node {
 /// which side initiated an active close. Only the I/O error kind is reported,
 /// so peer addresses that some transports put in error messages never reach
 /// the log.
-fn connection_close_cause(cause: Option<&ConnectionError>) -> String {
+fn connection_close_cause(cause: Option<&ConnectionError>) -> DisconnectReason {
     match cause {
-        None => "active close".to_string(),
-        Some(ConnectionError::KeepAliveTimeout) => "keep-alive timeout".to_string(),
-        Some(ConnectionError::IO(io_error)) => format!("I/O error: {:?}", io_error.kind()),
+        None => DisconnectReason::Active,
+        Some(ConnectionError::KeepAliveTimeout) => DisconnectReason::KeepAliveTimeout,
+        Some(ConnectionError::IO(io_error)) => DisconnectReason::Io(io_error.kind()),
     }
 }
 
@@ -812,7 +837,7 @@ mod tests {
     use crate::node::Node;
     use crate::node::p2p_message_handlers::receivers::block_receiver::create_block_receiver_channel;
     use crate::node::request_response_handler::block_fetcher::create_block_fetcher_channel;
-    use crate::node::response_worker::create_response_worker_channel;
+    use crate::node::response_worker::{ResponseSource, create_response_worker_channel};
     use crate::node::validation_worker::create_validation_channel;
     use crate::test_utils::free_dual_stack_port;
     use bitcoindrpc::BitcoinRpcConfig;
@@ -821,6 +846,7 @@ mod tests {
     use libp2p::core::transport::{DialOpts as TransportDialOpts, ListenerId, PortUse, Transport};
     use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
+    use libp2p::swarm::dial_opts::DialOpts;
     use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
     use libp2p::tcp::Config as TcpConfig;
     use libp2p::tcp::tokio::Transport as TcpTransport;
@@ -828,7 +854,7 @@ mod tests {
     use std::io;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use tokio::time::advance;
+    use tokio::time::{advance, timeout};
 
     #[tokio::test]
     async fn test_node_dial_timeout_does_not_hang() {
@@ -1456,6 +1482,56 @@ mod tests {
         assert_eq!(node.connection_tracker.ping_failures(connection), 1);
     }
 
+    #[tokio::test]
+    async fn invalid_block_disconnects_both_links_to_the_peer() {
+        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+        let mut node = build_test_node(config.clone());
+        let mut remote = build_test_node(config);
+        let peer = *remote.swarm.local_peer_id();
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = remote.swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        node.swarm.dial(address.clone()).unwrap();
+        node.swarm
+            .dial(
+                DialOpts::unknown_peer_id()
+                    .address(address)
+                    .allocate_new_port()
+                    .build(),
+            )
+            .unwrap();
+
+        let remote_task = tokio::spawn(async move { while remote.swarm.next().await.is_some() {} });
+        timeout(Duration::from_secs(5), async {
+            let responding_link = loop {
+                if let SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint,
+                    connection_id,
+                    num_established,
+                    ..
+                } = node.swarm.select_next_some().await
+                {
+                    assert_eq!(peer_id, peer);
+                    node.connection_tracker.handle_established(peer, &endpoint);
+                    if num_established.get() == 2 {
+                        break connection_id;
+                    }
+                }
+            };
+            node.disconnect_for_invalid_block(ResponseSource::new(peer, responding_link));
+            while node.swarm.is_connected(&peer) {
+                node.swarm.select_next_some().await;
+            }
+        })
+        .await
+        .expect("both connections must close after a consensus failure");
+        remote_task.abort();
+    }
+
     fn connection_closed(
         peer_id: PeerId,
         connection: u64,
@@ -1494,13 +1570,13 @@ mod tests {
 
     #[test]
     fn test_connection_close_cause_reports_active_close() {
-        assert_eq!(connection_close_cause(None), "active close");
+        assert_eq!(connection_close_cause(None).to_string(), "active close");
     }
 
     #[test]
     fn test_connection_close_cause_reports_keep_alive_timeout() {
         assert_eq!(
-            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)),
+            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)).to_string(),
             "keep-alive timeout"
         );
     }
@@ -1513,7 +1589,7 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             "reset by /onion3/exampleonionaddress:56886",
         ));
-        let cause = connection_close_cause(Some(&error));
+        let cause = connection_close_cause(Some(&error)).to_string();
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));

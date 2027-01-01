@@ -661,6 +661,9 @@ impl NodeActor {
                     &mut self.node.swarm,
                 );
             }
+            SwarmSend::DisconnectForInvalidBlock(source) => {
+                self.node.disconnect_for_invalid_block(source)
+            }
             SwarmSend::Disconnect(peer_id) => {
                 if self.node.swarm.disconnect_peer_id(peer_id).is_err() {
                     error!("Error disconnecting peer {peer_id}");

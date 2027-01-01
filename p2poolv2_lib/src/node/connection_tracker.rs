@@ -268,6 +268,14 @@ impl ConnectionTracker {
         self.connections_closed_unresponsive_total += 1;
     }
 
+    /// True while at least one link has kept this peer continuously connected
+    /// since the response was queued, even if the original link has closed.
+    pub(crate) fn connected_since(&self, peer_id: &PeerId, received_at: Instant) -> bool {
+        self.connected_peers
+            .get(peer_id)
+            .is_some_and(|info| info.connected_at <= received_at)
+    }
+
     /// Number of peers with at least one open connection.
     pub(crate) fn connected_peer_count(&self) -> u64 {
         self.connected_peers.len() as u64
@@ -466,6 +474,25 @@ mod tests {
             vec!["/ip4/1.2.3.4/tcp/46884".parse::<Multiaddr>().unwrap()],
             "a dial peer with a connection still open must not be redialed"
         );
+    }
+
+    #[test]
+    fn queued_response_applies_to_sibling_links_but_not_a_new_session() {
+        let mut tracker = ConnectionTracker::new(BlockedIps::default());
+        let peer = PeerId::random();
+        let endpoint = make_dialer_endpoint("/ip4/192.0.2.7/tcp/46884");
+        tracker.handle_established(peer, &endpoint);
+        let received_at = tracker.connected_peers[&peer].connected_at;
+        tracker.handle_established(peer, &endpoint);
+        tracker.handle_closed(&peer, 1);
+        assert!(tracker.connected_since(&peer, received_at));
+
+        tracker.handle_closed(&peer, 0);
+        assert!(!tracker.connected_since(&peer, received_at));
+        tracker.handle_established(peer, &endpoint);
+        tracker.connected_peers.get_mut(&peer).unwrap().connected_at =
+            received_at + Duration::from_secs(1);
+        assert!(!tracker.connected_since(&peer, received_at));
     }
 
     /// A dial peer that is connected to us inbound is connected: the reconnector

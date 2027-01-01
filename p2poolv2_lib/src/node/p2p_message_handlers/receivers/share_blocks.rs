@@ -13,10 +13,13 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
-use crate::shares::validation::{ShareValidator, validate_coinbase_only_at_index_zero};
+use crate::shares::validation::{
+    FailureKind, ShareValidator, ValidationError, validate_coinbase_only_at_index_zero,
+};
 use bitcoin::BlockHash;
 use libp2p::PeerId;
 use std::error::Error;
+use std::fmt;
 use tokio::sync::oneshot;
 use tracing::{debug, error, warn};
 
@@ -83,7 +86,7 @@ pub async fn handle_share_block(
                 peer_id,
             })
             .await;
-        return Err(gate_error);
+        return Err(gate_error.into());
     }
 
     clear_block_fetch(block_fetcher_handle, block_hash).await;
@@ -111,6 +114,25 @@ pub async fn handle_share_block(
     }
 }
 
+/// Only the arrival checks judge this peer's own copy independently of
+/// chain state. Keep their verdict distinct from later worker errors.
+#[derive(Debug)]
+pub(crate) struct BlockArrivalError(&'static str, ValidationError);
+
+impl BlockArrivalError {
+    pub(crate) fn is_consensus_failure(&self) -> bool {
+        self.1.kind() == FailureKind::Consensus
+    }
+}
+
+impl fmt::Display for BlockArrivalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.0, self.1)
+    }
+}
+
+impl Error for BlockArrivalError {}
+
 /// Run the arrival gates on a share block not yet in the store.
 ///
 /// The gates read only the block itself, so they run before the block is
@@ -121,11 +143,11 @@ fn validate_arrival_gates(
     share_block: &ShareBlock,
     block_hash: &BlockHash,
     share_validator: &(dyn ShareValidator + Send + Sync),
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<(), BlockArrivalError> {
     // If new block not in store, run minimal PoW check for dos prevention
     if let Err(validation_error) = share_validator.validate_header_on_arrival(&share_block.header) {
         warn!("Rejecting share block {block_hash} with invalid header: {validation_error}");
-        return Err(format!("Invalid share header: {validation_error}").into());
+        return Err(BlockArrivalError("Invalid share header", validation_error));
     }
 
     // Bind the header to its proof of work before buffering: a bitcoin
@@ -135,13 +157,16 @@ fn validate_arrival_gates(
         .validate_coinbase_proof(&share_block.header, &share_block.template_merkle_branches)
     {
         warn!("Rejecting share block {block_hash} with invalid coinbase proof: {validation_error}");
-        return Err(format!("Invalid coinbase proof: {validation_error}").into());
+        return Err(BlockArrivalError(
+            "Invalid coinbase proof",
+            validation_error,
+        ));
     }
 
     // Bound the block's size before the BlockReceiver buffers it.
     if let Err(validation_error) = share_validator.validate_block_size(share_block) {
         warn!("Rejecting oversized share block {block_hash}: {validation_error}");
-        return Err(format!("Oversized share block: {validation_error}").into());
+        return Err(BlockArrivalError("Oversized share block", validation_error));
     }
 
     // Tie the transactions to the hash the block is buffered and stored under.
@@ -154,9 +179,10 @@ fn validate_arrival_gates(
         warn!(
             "Rejecting share block {block_hash} whose body does not match its header: {validation_error}"
         );
-        return Err(
-            format!("Share block body does not match its header: {validation_error}").into(),
-        );
+        return Err(BlockArrivalError(
+            "Share block body does not match its header",
+            validation_error,
+        ));
     }
 
     // A coinbase-shaped transaction after index 0 makes the block itself
@@ -167,7 +193,10 @@ fn validate_arrival_gates(
         warn!(
             "Rejecting share block {block_hash} with a coinbase after index 0: {validation_error}"
         );
-        return Err(format!("Share block has a coinbase after index 0: {validation_error}").into());
+        return Err(BlockArrivalError(
+            "Share block has a coinbase after index 0",
+            validation_error,
+        ));
     }
 
     Ok(())
@@ -195,12 +224,21 @@ mod tests {
     use crate::node::validation_worker;
     use crate::node::validation_worker::ValidationReceiver;
     use crate::shares::share_block::ShareHeader;
-    use crate::shares::validation::{MockDefaultShareValidator, ValidationError};
+    use crate::shares::validation::MockDefaultShareValidator;
     use crate::test_utils::{
         TestShareBlockBuilder, empty_share_block_from_header, load_share_headers_test_data,
         test_coinbase_transaction,
     };
     use mockall::predicate::*;
+
+    #[test]
+    fn unavailable_local_data_never_faults_a_block_sender() {
+        let store_error = BlockArrivalError("header", ValidationError::store_access("read failed"));
+        let unavailable =
+            BlockArrivalError("header", ValidationError::unresolvable("history pruned"));
+        assert!(!store_error.is_consensus_failure());
+        assert!(!unavailable.is_consensus_failure());
+    }
 
     /// Create test validation, block receiver, and block fetcher handles.
     fn test_handles() -> (
