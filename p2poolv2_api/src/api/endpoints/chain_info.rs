@@ -6,10 +6,12 @@ use crate::api::error::ApiError;
 use crate::api::server::AppState;
 use crate::api::store_read::run_store_read_json;
 use axum::{extract::State, response::Response};
+use p2poolv2_lib::VERSION;
 use p2poolv2_lib::monitoring_events::ChainInfo;
 use std::sync::Arc;
 
-/// Returns chain state information including tip height, total work, and candidate info.
+/// Returns chain state information including software version, tip height,
+/// total work, and candidate info.
 ///
 /// Reads the store on a blocking thread and answers 503 when the API
 /// is at its store read limit.
@@ -55,6 +57,7 @@ pub(crate) async fn chain_info(State(state): State<Arc<AppState>>) -> Result<Res
         });
 
         let response = ChainInfo {
+            version: VERSION,
             genesis_blockhash,
             chain_tip_height,
             total_work,
@@ -134,6 +137,7 @@ mod tests {
         assert!(result.is_ok());
 
         let response = response_json(result.unwrap()).await;
+        assert_eq!(response["version"], VERSION);
         assert!(response["genesis_blockhash"].is_string());
         assert_eq!(response["chain_tip_height"], 0);
         assert!(response["chain_tip_blockhash"].is_string());

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod request_response;
+use crate::VERSION;
 use crate::config::Config;
 use bitcoin::BlockHash;
 use libp2p::connection_limits;
@@ -75,7 +76,7 @@ impl P2PoolBehaviour {
             network_prologue(config.stratum.chain, genesis_hash),
             local_key.public(),
         )
-        .with_agent_version(format!("p2poolv2/{}", env!("CARGO_PKG_VERSION")))
+        .with_agent_version(format!("p2poolv2/{VERSION}"))
         .with_push_listen_addr_updates(true);
         let identify_behaviour = identify::Behaviour::new(identify_config);
 

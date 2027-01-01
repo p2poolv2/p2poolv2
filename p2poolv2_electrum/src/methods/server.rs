@@ -8,6 +8,7 @@
 use crate::methods::blockchain::scripthash::HISTORY_PAGE_SIZE;
 use crate::methods::param;
 use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
+use p2poolv2_lib::VERSION;
 use p2poolv2_lib::accounting::payout::sharechain_pplns::pplns_window::{
     COINBASE_MATURITY, PAYOUT_DEPTH, PRUNE_DEPTH,
 };
@@ -125,7 +126,7 @@ pub(crate) fn server_features(chain_store_handle: &ChainStoreHandle) -> Result<V
 }
 
 fn software_version() -> String {
-    format!("P2Poolv2 {}", env!("CARGO_PKG_VERSION"))
+    format!("P2Poolv2 {VERSION}")
 }
 
 #[cfg(test)]

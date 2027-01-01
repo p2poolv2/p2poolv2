@@ -99,12 +99,17 @@
         <div>
           <nav>
             <ul>
-              <li>
+              <li style="display: flex; align-items: baseline; gap: 0.5rem">
                 <img
                   src="/static/p2poolv2-logo.png"
                   alt="P2Poolv2 Dashboard"
                   style="height: 2.5rem"
                 />
+                <small
+                  x-show="chainInfo && chainInfo.version"
+                  x-text="chainInfo && chainInfo.version ? 'v' + chainInfo.version : ''"
+                  style="color: var(--pico-muted-color)"
+                ></small>
               </li>
             </ul>
             <ul class="nav-links">
@@ -165,6 +170,14 @@
               <div class="overflow-auto">
                 <table>
                   <tbody>
+                    <tr>
+                      <th scope="row">Node Version</th>
+                      <td>
+                        <code
+                          x-text="chainInfo.version ? 'v' + chainInfo.version : 'N/A'"
+                        ></code>
+                      </td>
+                    </tr>
                     <tr>
                       <th scope="row">Genesis Blockhash</th>
                       <td>

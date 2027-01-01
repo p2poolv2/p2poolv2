@@ -23,6 +23,7 @@ const MONITORING_EVENT_CHANNEL_CAPACITY: usize = 256;
 /// JSON response for chain state information.
 #[derive(Clone, Debug, Serialize)]
 pub struct ChainInfo {
+    pub version: &'static str,
     pub genesis_blockhash: Option<String>,
     pub chain_tip_height: Option<u32>,
     pub total_work: String,

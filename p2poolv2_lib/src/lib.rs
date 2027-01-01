@@ -27,3 +27,6 @@ pub mod utils;
 pub mod test_utils;
 
 pub use service::spawn_peer_service;
+
+/// P2Poolv2 software version reported over P2P, Electrum, and the HTTP API.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
