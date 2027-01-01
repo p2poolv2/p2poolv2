@@ -5,6 +5,8 @@
 use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::config::PoolMode;
 use crate::shares::coinbase_proof::CoinbaseProof;
+#[cfg(not(feature = "sim"))]
+use crate::stratum::pending_blocks;
 use crate::stratum::{
     difficulty_adjuster::DifficultyAdjusterTrait,
     emission::Emission,
@@ -18,7 +20,7 @@ use crate::stratum::{
     },
 };
 use bitcoin::{block::Header, blockdata::block::Block, hashes::Hash};
-use bitcoindrpc::BitcoindRpcClient;
+use bitcoindrpc::{BitcoindRpcClient, BitcoindRpcError};
 use serde_json::json;
 use std::time::SystemTime;
 use tracing::{debug, error, info};
@@ -132,7 +134,7 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
             validation_result.coinbase.clone(),
             &job.blocktemplate,
         );
-        submit_block(&block, &stratum_context.bitcoindrpc_client).await;
+        pending_blocks::submit(block, &stratum_context).await;
     }
 
     // Mining difficulties are tracked as `truediffone`, i.e. difficulty is computed relative to mainnet
@@ -272,19 +274,51 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
     }
 }
 
-/// Submit block to bitcoind using the shared RPC client.
-///
-/// Logs bitcoind's result on success, including "duplicate" and
-/// "inconclusive" acceptances, and the rejection reason on failure.
-pub async fn submit_block(block: &Block, bitcoindrpc_client: &BitcoindRpcClient) {
-    tracing::info!(
-        "Submitting block to bitcoind: {:?}",
-        block.header.block_hash()
-    );
+/// Whether Core gave a conclusive answer for a found block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSubmission {
+    Accepted,
+    Rejected,
+    Retry,
+    Unresolved,
+}
+
+/// Submit a Bitcoin block, distinguishing an acknowledgement from an
+/// inconclusive reply, a rejection, or a failure with no verdict.
+/// A missing parent or a clock behind the block can resolve without
+/// changing the block. Leave these for the slower background retries.
+pub async fn submit_block(
+    block: &Block,
+    bitcoindrpc_client: &BitcoindRpcClient,
+) -> BlockSubmission {
+    let hash = block.block_hash();
+    info!("Submitting block to bitcoind: {hash}");
     match bitcoindrpc_client.submit_block(block).await {
-        Ok(None) => info!("Block submitted successfully"),
-        Ok(Some(result)) => info!("Block submitted successfully: {}", result),
-        Err(e) => error!("Failed to submit block: {}", e),
+        Ok(None) => {
+            info!("Block submitted successfully: {hash}");
+            BlockSubmission::Accepted
+        }
+        Ok(Some(result)) if result == "duplicate" => {
+            info!("Core already has block {hash}");
+            BlockSubmission::Accepted
+        }
+        Ok(Some(result)) => {
+            error!("No verdict for Bitcoin block {hash}: {result}");
+            BlockSubmission::Retry
+        }
+        Err(error) => {
+            error!("Failed to submit block {hash}: {error}");
+            match error {
+                BitcoindRpcError::BlockRejected(reason)
+                    if matches!(reason.as_str(), "time-too-new" | "prev-blk-not-found") =>
+                {
+                    BlockSubmission::Retry
+                }
+                BitcoindRpcError::BlockRejected(_) => BlockSubmission::Rejected,
+                _ if error.can_retry_submission() => BlockSubmission::Retry,
+                _ => BlockSubmission::Unresolved,
+            }
+        }
     }
 }
 

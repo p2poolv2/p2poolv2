@@ -18,6 +18,8 @@ use crate::stratum::error::Error;
 use crate::stratum::error::StratumErrorCode;
 use crate::stratum::message_handlers::handle_message;
 use crate::stratum::messages::{Request, Response};
+#[cfg(not(feature = "sim"))]
+use crate::stratum::pending_blocks;
 use crate::stratum::session::Session;
 use crate::stratum::session_timeout::{self, check_session_timeouts};
 use crate::stratum::tls::{
@@ -290,6 +292,13 @@ impl StratumServer {
                 "Failed to create BitcoindRpcClient: {e}"
             )))
         })?;
+
+        #[cfg(not(feature = "sim"))]
+        let _recovery = pending_blocks::resume(
+            self.chain_store_handle.store_handle().store(),
+            bitcoindrpc_client.clone(),
+        )
+        .await;
 
         if !wait_for_chain_sync(
             &self.chain_store_handle,
