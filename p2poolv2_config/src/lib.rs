@@ -158,6 +158,10 @@ pub struct StratumConfig<State = Raw> {
     /// connections. Set to false when bootstrapping a new network.
     #[serde(default = "default_wait_for_chain_sync")]
     pub wait_for_chain_sync: bool,
+    /// Require ongoing confirmed share work with peers before serving miners.
+    /// Leave off for bootstrap nodes. Only applies to P2Poolv2 mode.
+    #[serde(default)]
+    pub require_share_chain_progress: bool,
     /// Pool operating mode. Defaults to P2Poolv2 when not specified.
     #[serde(default)]
     pub mode: PoolMode,
@@ -351,6 +355,7 @@ impl StratumConfig<Raw> {
             tls_cert_path: self.tls_cert_path,
             tls_key_path: self.tls_key_path,
             wait_for_chain_sync: self.wait_for_chain_sync,
+            require_share_chain_progress: self.require_share_chain_progress,
             mode: self.mode,
             bootstrap_address_parsed: Some(bootstrap_address_parsed),
             donation_address_parsed,
@@ -425,6 +430,7 @@ impl StratumConfig<Raw> {
             tls_cert_path: None,
             tls_key_path: None,
             wait_for_chain_sync: true,
+            require_share_chain_progress: false,
             mode: PoolMode::default(),
             bootstrap_address_parsed: None,
             donation_address_parsed: None,
@@ -1859,6 +1865,14 @@ mod tests {
         let parsed = config.parse().unwrap();
         assert!(parsed.donation_address_parsed.is_none());
         assert!(parsed.fee_address_parsed.is_none());
+    }
+
+    #[test]
+    fn share_chain_progress_is_opt_in() {
+        let mut config = StratumConfig::<Raw>::new_for_test_default();
+        assert!(!config.require_share_chain_progress);
+        config.require_share_chain_progress = true;
+        assert!(config.parse().unwrap().require_share_chain_progress);
     }
 
     #[test]

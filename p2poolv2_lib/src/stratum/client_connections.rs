@@ -19,6 +19,7 @@ pub struct ClientChannels {
 /// Commands that can be sent to the ClientConnections actor
 #[derive(Debug)]
 pub enum ClientConnectionCommand {
+    DisconnectAll,
     Add {
         addr: SocketAddr,
         response: oneshot::Sender<(mpsc::Receiver<Arc<String>>, oneshot::Receiver<()>)>,
@@ -54,6 +55,14 @@ impl ClientConnectionsHandle {
         (messages_rx, shutdown_rx)
     }
 
+    /// Signal every registered client to close after its current handler returns.
+    pub(crate) async fn disconnect_all(&self) {
+        let _ = self
+            .cmd_tx
+            .send(ClientConnectionCommand::DisconnectAll)
+            .await;
+    }
+
     /// Send a message to all clients
     /// Don't wait for the actor to respond. Fire and forget.
     pub async fn send_to_all(&self, message: Arc<String>) {
@@ -74,6 +83,7 @@ impl ClientConnectionsHandle {
 #[cfg(test)]
 mockall::mock! {
     pub ClientConnectionsHandle {
+        pub async fn disconnect_all(&self);
         pub async fn add(&self, addr: SocketAddr) -> (mpsc::Receiver<Arc<String>>, oneshot::Receiver<()>);
         pub async fn send_to_all(&self, message: Arc<String>);
         pub async fn send_to_client(&self, addr: SocketAddr, message: Arc<String>) -> bool;
@@ -169,6 +179,11 @@ pub async fn start_connections_handler() -> ClientConnectionsHandle {
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
+                ClientConnectionCommand::DisconnectAll => {
+                    for (_, channels) in connections.clients.drain() {
+                        let _ = channels.shutdown_tx.send(());
+                    }
+                }
                 ClientConnectionCommand::Add { addr, response } => {
                     let (message_rx, shutdown_rx) = connections.add(addr);
                     let _ = response.send((message_rx, shutdown_rx));
@@ -190,6 +205,26 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn disconnect_all_only_stops_registered_clients() {
+        let handle = start_connections_handler().await;
+        let first = SocketAddr::from((Ipv4Addr::LOCALHOST, 3001));
+        let second = SocketAddr::from((Ipv4Addr::LOCALHOST, 3002));
+        let (_, stopped_first) = handle.add(first).await;
+        let (_, stopped_second) = handle.add(second).await;
+        handle.disconnect_all().await;
+        let (mut receiver, mut stopped_new) = handle.add(first).await;
+        stopped_first.await.unwrap();
+        stopped_second.await.unwrap();
+        let message = Arc::new("fresh job".to_string());
+        handle.send_to_all(message.clone()).await;
+        assert_eq!(receiver.recv().await.unwrap(), message);
+        assert_eq!(
+            stopped_new.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+    }
 
     #[test]
     fn test_client_connections_add() {

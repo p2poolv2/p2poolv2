@@ -24,6 +24,8 @@ use bitcoin::hashes::{Hash, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{Address, BlockHash, CompactTarget};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Hex characters per byte.
 const HEX_PER_BYTE: usize = 2;
@@ -135,6 +137,9 @@ fn split_coinbase2(
 /// suffix (fields after time), so that per-share hashing inserts a fresh 4-byte
 /// timestamp between them without rebuilding the whole commitment.
 pub struct PreparedNotifyParams {
+    /// Monotonic time of the underlying Bitcoin template at the notifier.
+    /// Unset for unpublished templates constructed directly by the builder.
+    pub(super) received_at: Option<Instant>,
     /// Pre-serialized JSON notify string with placeholder job_id and coinbase2
     json_template: String,
     /// Byte offset of the 16-char job_id placeholder in json_template
@@ -180,6 +185,11 @@ pub struct PreparedNotifyParams {
 }
 
 impl PreparedNotifyParams {
+    /// Age of the published Bitcoin template, independent of share tip changes.
+    pub fn bitcoin_template_age(&self) -> Option<Duration> {
+        self.received_at.map(|received| received.elapsed())
+    }
+
     /// The ASERT-computed pool target for shares built on these params.
     pub fn bits(&self) -> bitcoin::CompactTarget {
         self.bits
@@ -440,6 +450,7 @@ impl PreparedNotifyParamsBuilder {
         );
 
         Ok(PreparedNotifyParams {
+            received_at: None,
             json_template,
             job_id_offset,
             coinbase2_offset,

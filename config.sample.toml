@@ -34,6 +34,11 @@ path = "./store.db"
 pplns_ttl_days = 7
 
 [stratum]
+# Optional for established P2Poolv2 networks. Requires advancing work from a
+# connected chain. Pause miners after 30s disconnected or 5m without progress.
+# Also pause after 90s without a fresh Bitcoin template.
+# Keep disabled on bootstrap nodes. Hydrapool ignores this setting.
+require_share_chain_progress = false
 hostname = "0.0.0.0"
 port = 3333
 # Optional TLS listener for miners outside your LAN (stratum+ssl://host:tls_port).
