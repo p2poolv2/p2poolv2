@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
 use crate::stratum::work::coinbase::extract_outputs_from_coinbase2;
 use crate::stratum::work::tracker::JobTracker;
 use bitcoin::Amount;
 use std::sync::Arc;
 
-/// Parse the coinbase in the latest job and return
+/// Report the latest job's payout distribution and the coinbase size a
+/// miner reconstructs from the two hex fragments and both extranonces.
 pub fn get_distribution(
     tracker: &Arc<JobTracker>,
     pool_signature_length: usize,
@@ -39,6 +41,13 @@ pub fn get_distribution(
             }
 
             exposition.push_str(&format!("coinbase_total {total_value}\n"));
+            let size = job_details.coinbase1.len() / 2
+                + EXTRANONCE1_SIZE
+                + EXTRANONCE2_SIZE
+                + job_details.coinbase2.len() / 2;
+            exposition.push_str("# HELP stratum_coinbase_size_bytes Coinbase bytes assembled by the miner for the latest job\n");
+            exposition.push_str("# TYPE stratum_coinbase_size_bytes gauge\n");
+            exposition.push_str(&format!("stratum_coinbase_size_bytes {size}\n"));
             Some(exposition)
         }
         Err(e) => {
@@ -143,6 +152,40 @@ mod tests {
             "coinbase_output{index=\"0\",address=\"tb1q3udk7r26qs32ltf9nmqrjaaa7tr55qmkk30q5d\"} 4900000000"
         ));
         assert!(exposition.contains("coinbase_total 5000000000"));
+    }
+
+    #[tokio::test]
+    async fn reports_the_bytes_a_miner_assembles_for_a_large_coinbase() {
+        let tracker = start_tracker_actor();
+        let address = parse_address(
+            "tb1q3udk7r26qs32ltf9nmqrjaaa7tr55qmkk30q5d",
+            Network::Signet,
+        )
+        .unwrap();
+        let output = TxOut {
+            value: Amount::ONE_SAT,
+            script_pubkey: address.script_pubkey(),
+        };
+        let coinbase1 = "01000000";
+        let coinbase2 = create_valid_coinbase2(b"P2Poolv2", &vec![output; 253]);
+        let assembled =
+            hex::decode(format!("{coinbase1}0123456789abcdef01234567{coinbase2}")).unwrap();
+        tracker.insert_job(
+            Arc::new(create_test_template()),
+            coinbase1.to_string(),
+            coinbase2,
+            None,
+            TEST_COINBASE_NSECS,
+            vec![],
+            tracker.get_next_job_id(),
+        );
+
+        let metrics = get_distribution(&tracker, 8, Network::Signet).unwrap();
+        assert!(metrics.contains("# TYPE stratum_coinbase_size_bytes gauge\n"));
+        assert!(metrics.contains(&format!(
+            "stratum_coinbase_size_bytes {}\n",
+            assembled.len()
+        )));
     }
 
     #[tokio::test]
