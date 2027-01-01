@@ -13,7 +13,7 @@ use crate::node::behaviour::request_response::RequestResponseEvent;
 use crate::node::messages::{InventoryMessage, Message};
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
 use crate::node::request_sender::RequestSender;
-use crate::node::response_worker::{ResponseWorkerEvent, ResponseWorkerSender};
+use crate::node::response_worker::{ResponseSource, ResponseWorkerEvent, ResponseWorkerSender};
 use crate::node::validation_worker::ValidationSender;
 use crate::service::PeerHandle;
 use crate::service::p2p_service::RequestContext;
@@ -369,8 +369,7 @@ impl<C: Send + Sync + 'static> RequestResponseHandler<C> {
         // path (header sync re-requests, the fetcher's request timeout).
         let message_type = response.message_type();
         match self.response_worker_handle.try_send(ResponseWorkerEvent {
-            peer,
-            connection_id,
+            source: ResponseSource::new(peer, connection_id),
             response,
         }) {
             Ok(()) => {}
@@ -631,8 +630,8 @@ mod tests {
         let event = response_worker_rx
             .try_recv()
             .expect("response handed to the worker, not processed on the driver");
-        assert_eq!(event.peer, peer_id);
-        assert_eq!(event.connection_id, ConnectionId::new_unchecked(1));
+        assert_eq!(event.source.peer, peer_id);
+        assert_eq!(event.source.connection_id, ConnectionId::new_unchecked(1));
         assert!(matches!(event.response, Message::NotFound(_)));
     }
 

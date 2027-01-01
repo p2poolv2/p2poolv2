@@ -10,6 +10,7 @@ use crate::node::messages::{GetData, Message};
 use crate::node::organise_worker::CandidateChangedSignal;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
 use crate::node::request_response_handler::block_fetcher::{BlockFetcherEvent, BlockFetcherHandle};
+use crate::node::response_worker::ResponseSource;
 use crate::node::validation_worker::ValidationSender;
 use crate::service::p2p_service::RequestContext;
 #[cfg(test)]
@@ -19,7 +20,6 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::validation::ShareValidator;
 use crate::utils::time_provider::TimeProvider;
-use libp2p::swarm::ConnectionId;
 use receivers::getblocks::handle_getblocks;
 use receivers::getdata::handle_getdata_block;
 use receivers::getheaders::handle_getheaders;
@@ -155,7 +155,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
 /// Unlike handle_request, this is called directly without the Tower service
 /// layers (rate limiting, inactivity tracking). Responses are solicited by
 /// us and libp2p only delivers them for matching outstanding requests.
-/// Close the exact responding connection if its block fails a consensus
+/// Disconnect the responding peer if its block fails a consensus
 /// check on arrival. Local errors and deferred checks do not fault the sender.
 ///
 /// The swarm_tx channel is provided so that individual response handlers can
@@ -163,8 +163,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
 /// back to the peer.
 #[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
 pub async fn handle_response<C: Send + Sync>(
-    peer: libp2p::PeerId,
-    connection_id: ConnectionId,
+    source: ResponseSource,
     response: Message,
     chain_store_handle: ChainStoreHandle,
     swarm_tx: mpsc::Sender<SwarmSend<C>>,
@@ -174,6 +173,7 @@ pub async fn handle_response<C: Send + Sync>(
     block_receiver_handle: BlockReceiverHandle,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let peer = source.peer;
     debug!("Received response {} from peer: {}", response, peer);
     match response {
         Message::ShareHeaders(share_headers) => handle_share_headers(
@@ -208,7 +208,7 @@ pub async fn handle_response<C: Send + Sync>(
                 .downcast_ref::<BlockArrivalError>()
                 .is_some_and(BlockArrivalError::is_consensus_failure)
                 && let Err(send_error) = swarm_tx
-                    .send(SwarmSend::DisconnectForInvalidBlock(connection_id))
+                    .send(SwarmSend::DisconnectForInvalidBlock(source))
                     .await
             {
                 error!("Failed to request a disconnect for an invalid block: {send_error}");
@@ -268,6 +268,7 @@ mod tests {
     use bitcoin::hashes::Hash as _;
     use bitcoin::{BlockHash, CompactTarget};
     use libp2p::PeerId;
+    use libp2p::swarm::ConnectionId;
     use mockall::predicate::*;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -907,8 +908,7 @@ mod tests {
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
         let result = handle_response(
-            peer_id,
-            ConnectionId::new_unchecked(1),
+            ResponseSource::new(peer_id, ConnectionId::new_unchecked(1)),
             Message::ShareHeaders(share_header_batch_with_empty_branches(share_headers)),
             chain_store_handle,
             swarm_tx,
@@ -924,8 +924,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_response_disconnects_only_the_sending_link_on_consensus_failure() {
-        let connection = ConnectionId::new_unchecked(17);
+    async fn consensus_failure_identifies_the_peer_and_responding_link() {
+        let source = ResponseSource::new(PeerId::random(), ConnectionId::new_unchecked(17));
         let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<()>>(1);
         let (fetcher, validation, receiver) = test_handles();
         let mut store = ChainStoreHandle::default();
@@ -936,8 +936,7 @@ mod tests {
             .returning(|_| Err(ValidationError::consensus("invalid header")));
 
         let result = handle_response(
-            PeerId::random(),
-            connection,
+            source,
             Message::ShareBlock(valid_share_block_from_fixture()),
             store,
             swarm_tx,
@@ -951,7 +950,7 @@ mod tests {
 
         assert!(result.is_err());
         assert!(
-            matches!(swarm_rx.try_recv(), Ok(SwarmSend::DisconnectForInvalidBlock(sender)) if sender == connection)
+            matches!(swarm_rx.try_recv(), Ok(SwarmSend::DisconnectForInvalidBlock(sender)) if sender == source)
         );
     }
 
@@ -968,8 +967,7 @@ mod tests {
             .returning(|_| Err(ValidationError::recoverable("future timestamp")));
 
         let result = handle_response(
-            PeerId::random(),
-            ConnectionId::new_unchecked(1),
+            ResponseSource::new(PeerId::random(), ConnectionId::new_unchecked(1)),
             Message::ShareBlock(valid_share_block_from_fixture()),
             store,
             swarm_tx,
@@ -997,8 +995,7 @@ mod tests {
 
         let block_hash = BlockHash::all_zeros();
         let result = handle_response(
-            peer_id,
-            ConnectionId::new_unchecked(1),
+            ResponseSource::new(peer_id, ConnectionId::new_unchecked(1)),
             Message::NotFound(GetData::Block(block_hash)),
             chain_store_handle,
             swarm_tx,
@@ -1042,8 +1039,7 @@ mod tests {
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
         let result = handle_response(
-            peer_id,
-            ConnectionId::new_unchecked(1),
+            ResponseSource::new(peer_id, ConnectionId::new_unchecked(1)),
             Message::Inventory(inventory),
             chain_store_handle,
             swarm_tx,
@@ -1066,8 +1062,7 @@ mod tests {
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
         let result = handle_response(
-            peer_id,
-            ConnectionId::new_unchecked(1),
+            ResponseSource::new(peer_id, ConnectionId::new_unchecked(1)),
             Message::GetData(GetData::Block(BlockHash::all_zeros())),
             chain_store_handle,
             swarm_tx,

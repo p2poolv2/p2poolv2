@@ -29,16 +29,34 @@ use libp2p::request_response::ResponseChannel;
 use libp2p::swarm::ConnectionId;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::error;
 
 /// Channel capacity for inbound responses awaiting processing.
 const RESPONSE_WORKER_CHANNEL_CAPACITY: usize = 1024;
 
-/// An inbound response handed to the worker for processing.
-pub struct ResponseWorkerEvent {
+/// Capture the peer and its responding link before the response is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseSource {
     pub peer: PeerId,
     pub connection_id: ConnectionId,
+    pub received_at: Instant,
+}
+
+impl ResponseSource {
+    pub(super) fn new(peer: PeerId, connection_id: ConnectionId) -> Self {
+        Self {
+            peer,
+            connection_id,
+            received_at: Instant::now(),
+        }
+    }
+}
+
+/// An inbound response handed to the worker for processing.
+pub struct ResponseWorkerEvent {
+    pub source: ResponseSource,
     pub response: Message,
 }
 
@@ -106,8 +124,7 @@ impl ResponseWorker {
     pub async fn run(mut self) -> Result<(), ResponseWorkerError> {
         while let Some(event) = self.receiver.recv().await {
             if let Err(error) = handle_response(
-                event.peer,
-                event.connection_id,
+                event.source,
                 event.response,
                 self.chain_store_handle.clone(),
                 self.swarm_tx.clone(),
@@ -119,7 +136,10 @@ impl ResponseWorker {
             )
             .await
             {
-                error!("Error handling response from peer {}: {error}", event.peer);
+                error!(
+                    "Error handling response from peer {}: {error}",
+                    event.source.peer
+                );
             }
         }
         Ok(())
