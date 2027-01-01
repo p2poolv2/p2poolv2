@@ -566,7 +566,6 @@ impl Node {
                 info!(
                     "Disconnected from peer: {peer_id} on connection {connection_id} ({close_cause})"
                 );
-                self.swarm.behaviour_mut().remove_peer(&peer_id);
                 self.request_response_handler.remove_peer(&peer_id);
                 let _ = self
                     .monitoring_event_sender
@@ -1517,5 +1516,43 @@ mod tests {
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));
+    }
+
+    /// The last close of a peer must leave its address in the Kademlia
+    /// routing table, so the node can read it later.
+    #[tokio::test]
+    async fn test_last_connection_close_keeps_peer_in_routing_table() {
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let peer = PeerId::random();
+        node.swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&peer, "/ip4/1.2.3.4/tcp/46884".parse().unwrap());
+        let in_table_before_close = node
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| {
+                bucket
+                    .iter()
+                    .any(|entry| entry.node.key.preimage() == &peer)
+            });
+        assert!(in_table_before_close);
+
+        node.handle_swarm_event(connection_closed(peer, 1, 0))
+            .unwrap();
+
+        let in_table_after_close = node
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| {
+                bucket
+                    .iter()
+                    .any(|entry| entry.node.key.preimage() == &peer)
+            });
+        assert!(in_table_after_close);
     }
 }
