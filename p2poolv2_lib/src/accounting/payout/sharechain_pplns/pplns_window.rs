@@ -283,6 +283,18 @@ struct UncleEntry {
 /// in `confirmed_entries`.
 type CandidateWalk = (Vec<(BlockHash, ShareHeader)>, usize);
 
+/// The confirmed height index and the batch did not describe the same chain.
+/// Only these failures warrant another snapshot of the tip and range.
+#[derive(Debug, thiserror::Error)]
+enum InconsistentRange {
+    #[error("Incomplete confirmed PPLNS history, missing height {missing} in {from}..={to}")]
+    Gap { missing: u32, from: u32, to: u32 },
+    #[error("Confirmed PPLNS tip changed at height {0}")]
+    TipChanged(u32),
+    #[error("Confirmed PPLNS branch changed below height {0}")]
+    BranchChanged(u32),
+}
+
 /// Why a payout distribution could not be produced.
 ///
 /// The two cases need opposite responses from validation, which is the only
@@ -728,8 +740,20 @@ impl PplnsWindow {
     /// handles reorgs by removing only the divergent entries and loading
     /// the new fork, and evicts entries beyond `cache_capacity`.
     ///
+    /// Retry a gap or a changed branch once, rechecking the tip and fork point.
     /// Returns Ok(true) if the cache was updated, Ok(false) if no changes.
     pub fn update(
+        &mut self,
+        chain_store_handle: &ChainStoreHandle,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        match self.update_once(chain_store_handle) {
+            Err(error) if error.is::<InconsistentRange>() => self.update_once(chain_store_handle),
+            result => result,
+        }
+    }
+
+    /// Read the current tip and derive the range from this attempt's fork point.
+    fn update_once(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -896,29 +920,35 @@ impl PplnsWindow {
         to_height: u32,
         tip_blockhash: BlockHash,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        //* Replace a short batch in full so the retry cannot mix two forks.
-        let read_range =
-            || chain_store_handle.get_confirmed_headers_in_range(from_height, to_height);
-        let mut confirmed_headers = read_range()?;
+        //* Check the whole range fits between the cached parent and the observed tip.
+        let confirmed_headers =
+            chain_store_handle.get_confirmed_headers_in_range(from_height, to_height)?;
         let required = (u64::from(to_height) + 1).saturating_sub(u64::from(from_height));
         if u64::try_from(confirmed_headers.len())? < required {
-            drop(confirmed_headers);
-            confirmed_headers = read_range()?;
             let mut heights = confirmed_headers.iter().map(|entry| entry.height);
             if let Some(missing) = (from_height..=to_height)
                 .rev()
                 .find(|height| heights.next() != Some(*height))
             {
-                return Err(format!(
-                    "Incomplete confirmed PPLNS history after retry, missing height {missing} in {from_height}..={to_height}"
-                ).into());
+                return Err(InconsistentRange::Gap {
+                    missing,
+                    from: from_height,
+                    to: to_height,
+                }
+                .into());
             }
         }
-        let Some(newest) = confirmed_headers.first() else {
-            return Ok(());
-        };
-        if newest.blockhash != tip_blockhash {
-            return Err(format!("Confirmed PPLNS tip changed at height {to_height}").into());
+        let newest = confirmed_headers
+            .first()
+            .map(|entry| entry.blockhash)
+            .or(self.cached_tip_blockhash);
+        if newest != Some(tip_blockhash) {
+            return Err(InconsistentRange::TipChanged(to_height).into());
+        }
+        if let (Some(oldest), Some(parent)) = (confirmed_headers.last(), self.cached_tip_blockhash)
+            && oldest.header.prev_share_blockhash != parent
+        {
+            return Err(InconsistentRange::BranchChanged(from_height).into());
         }
 
         //* Resolve all uncle rewards before adding any shares to the window.
@@ -1305,6 +1335,41 @@ mod tests {
         assert!(window.is_empty());
         assert_eq!(window.cached_tip_blockhash, None);
         assert_eq!(window.cached_top_height, None);
+    }
+
+    #[test]
+    fn reorg_during_confirmed_read_refreshes_tip_and_range_together() {
+        let (headers, replacement) = build_test_chain(3, &[PUBKEY_G, PUBKEY_2G, PUBKEY_3G]);
+        let original = build_test_header(&headers[1].blockhash.to_string(), PUBKEY_4G, 2);
+        let original_tip = original.block_hash();
+        let replacement_miner = headers[0].header.miner_bitcoin_address.clone();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_chain_tip()
+            .times(1)
+            .return_once(move || Ok(original_tip));
+        store
+            .expect_get_chain_tip()
+            .times(1)
+            .return_once(move || Ok(replacement));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .withf(|from, to| *from == 0 && *to == 2)
+            .times(2)
+            .returning(move |_, _| Ok(headers.clone()));
+
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        assert!(window.update(&store).unwrap());
+        assert_eq!(window.cached_tip_blockhash, Some(replacement));
+        assert_eq!(window.confirmed_entries.len(), 3);
+        let distribution = window
+            .get_distribution_from_start_hash(replacement, &store)
+            .unwrap();
+        assert!(distribution.contains_key(&replacement_miner));
+        assert!(!distribution.contains_key(&original.miner_bitcoin_address));
     }
 
     #[test]
