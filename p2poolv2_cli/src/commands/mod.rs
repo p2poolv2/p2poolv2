@@ -193,6 +193,18 @@ pub enum PeersCommands {
 /// does not see a global --db-path given before the subcommand.
 fn validate(cli: &Cli) -> Result<(), &'static str> {
     match &cli.command {
+        Some(Commands::Shares {
+            share_block_transactions: true,
+            ..
+        }) if cli.db_path.is_some() => {
+            Err("--share-block-transactions cannot be used with --db-path")
+        }
+        Some(Commands::Shares {
+            template_merkle_branches: true,
+            ..
+        }) if cli.db_path.is_some() => {
+            Err("--template-merkle-branches cannot be used with --db-path")
+        }
         Some(
             Commands::Shares { dot: true, .. }
             | Commands::Candidates { dot: true, .. }
@@ -390,6 +402,32 @@ mod tests {
     fn shares_without_dot_or_db_path_is_accepted() {
         let cli = Cli::try_parse_from(["p2poolv2_cli", "shares"]).unwrap();
         assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn api_shares_accepts_detail_flags() {
+        let cli = Cli::try_parse_from(["p2poolv2_cli", "shares", "-s", "-m"]).unwrap();
+        assert_eq!(validate(&cli), Ok(()));
+    }
+
+    #[test]
+    fn offline_shares_rejects_transactions() {
+        let cli =
+            Cli::try_parse_from(["p2poolv2_cli", "--db-path", "/store", "shares", "-s"]).unwrap();
+        assert_eq!(
+            validate(&cli),
+            Err("--share-block-transactions cannot be used with --db-path")
+        );
+    }
+
+    #[test]
+    fn offline_shares_rejects_merkle_branches() {
+        let cli =
+            Cli::try_parse_from(["p2poolv2_cli", "shares", "-m", "--db-path", "/store"]).unwrap();
+        assert_eq!(
+            validate(&cli),
+            Err("--template-merkle-branches cannot be used with --db-path")
+        );
     }
 
     #[test]
