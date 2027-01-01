@@ -74,6 +74,7 @@ pub struct UncleInfo {
     #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
     pub miner_address: WitnessProgram,
     pub timestamp: u32,
+    pub bits: CompactTarget,
     pub height: Option<u32>,
 }
 
@@ -726,6 +727,7 @@ impl Store {
                 miner_bitcoin_address: header.miner_bitcoin_address.to_string(),
                 miner_address: header.miner_address,
                 timestamp: header.time,
+                bits: header.bits,
                 height: metadata_map.get(&blockhash).copied(),
             })
             .collect()
@@ -4127,6 +4129,7 @@ mod tests {
             miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             miner_address: make_test_share_program(2),
             timestamp: 1_700_000_010,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
             height: Some(41),
         };
 
@@ -4154,6 +4157,7 @@ mod tests {
             miner_bitcoin_address: "tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q".to_string(),
             miner_address: make_test_share_program(2),
             timestamp: 1_700_000_005,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
             height: Some(10),
         };
 
@@ -4179,6 +4183,7 @@ mod tests {
             miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             miner_address: make_test_share_program(2),
             timestamp: 1_700_000_005,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
             height: None,
         };
 

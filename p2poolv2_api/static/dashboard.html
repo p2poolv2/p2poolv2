@@ -180,6 +180,18 @@
                       ></td>
                     </tr>
                     <tr>
+                      <th scope="row">Chain Tip Difficulty</th>
+                      <td
+                        x-text="hashrateWindowShares.length > 0 ? difficultyWithHashrate(hashrateWindowShares[0].bits) : 'N/A'"
+                      ></td>
+                    </tr>
+                    <tr>
+                      <th scope="row">100-block Hashrate</th>
+                      <td
+                        x-text="sharechainHashrate != null ? formatHashrate(sharechainHashrate) : 'N/A'"
+                      ></td>
+                    </tr>
+                    <tr>
                       <th scope="row">Total Work</th>
                       <td>
                         <code x-text="chainInfo.total_work || 'N/A'"></code>
@@ -253,7 +265,7 @@
                           ></code>
                         </td>
                         <td
-                          x-text="row.share.bits ? difficultyFromBits(row.share.bits) : ''"
+                          x-text="row.share.bits ? difficultyWithHashrate(row.share.bits) : ''"
                         ></td>
                         <td x-text="formatTimestamp(row.share.timestamp)"></td>
                         <td

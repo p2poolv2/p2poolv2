@@ -51,6 +51,48 @@ function formatDifficulty(value) {
     return formatted + suffixes[tier];
 }
 
+function formatHashrate(hashesPerSecond) {
+    var units = ["H/s", "KH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s", "ZH/s"];
+    var tier = 0;
+    var scaled = hashesPerSecond;
+    while (scaled >= 1000 && tier < units.length - 1) {
+        scaled = scaled / 1000;
+        tier = tier + 1;
+    }
+    var formatted =
+        scaled >= 100
+            ? scaled.toFixed(0)
+            : scaled >= 10
+              ? scaled.toFixed(1)
+              : scaled.toFixed(2);
+    return formatted + " " + units[tier];
+}
+
+// Number of share intervals the hashrate estimate spans, as the dashboard's
+// "100-block Hashrate" label states. The window holds one more share than
+// this, since the oldest share only marks its start.
+var HASHRATE_WINDOW_INTERVALS = 100;
+
+// Target seconds between shares. Mirrors IDEAL_BLOCK_TIME in
+// p2poolv2_lib/src/sim_overrides.rs; sim builds may override it there.
+var TARGET_SHARE_INTERVAL_SECONDS = 10;
+
+// Hashrate in hashes per second implied by a share difficulty: the work of
+// one share at that difficulty, mined once per target share interval.
+function hashrateFromBits(bits) {
+    return Number(workFromBits(bits)) / TARGET_SHARE_INTERVAL_SECONDS;
+}
+
+// Difficulty with the hashrate it implies, e.g. "50.0K (50.0 TH/s)".
+function difficultyWithHashrate(bits) {
+    return (
+        difficultyFromBits(bits) +
+        " (" +
+        formatHashrate(hashrateFromBits(bits)) +
+        ")"
+    );
+}
+
 // Block explorer base URLs keyed by the bitcoind chain name reported by
 // /found_blocks. Chains without a public explorer are left out.
 var EXPLORER_BASE_URLS = {
@@ -221,6 +263,45 @@ function dashboard() {
             return rows;
         },
 
+        // The most recent confirmed shares, highest first, that the hashrate
+        // estimate spans.
+        get hashrateWindowShares() {
+            var sorted = this.shares.slice().sort((left, right) => {
+                return right.height - left.height;
+            });
+            return sorted.slice(0, HASHRATE_WINDOW_INTERVALS + 1);
+        },
+
+        // Sharechain hashrate in hashes per second, estimated as the work
+        // mined over the window divided by the time it spans. Chain work
+        // credits uncles, so their work counts too. The oldest share only
+        // marks the start of the window: its own work and its uncles' work
+        // were mined before it. Returns null until the full window is loaded,
+        // so the estimate always spans HASHRATE_WINDOW_INTERVALS, or when
+        // the timestamps span no time.
+        get sharechainHashrate() {
+            var window = this.hashrateWindowShares;
+            if (window.length < HASHRATE_WINDOW_INTERVALS + 1) return null;
+            var newest = window[0];
+            var oldest = window[window.length - 1];
+            var elapsedSeconds = newest.timestamp - oldest.timestamp;
+            if (elapsedSeconds <= 0) return null;
+            var totalWork = 0n;
+            for (var index = 0; index < window.length - 1; index++) {
+                var share = window[index];
+                totalWork = totalWork + workFromBits(share.bits);
+                for (
+                    var uncleIndex = 0;
+                    uncleIndex < share.uncles.length;
+                    uncleIndex++
+                ) {
+                    totalWork =
+                        totalWork + workFromBits(share.uncles[uncleIndex].bits);
+                }
+            }
+            return Number(totalWork) / elapsedSeconds;
+        },
+
         get totalSharesPages() {
             return Math.max(
                 1,
@@ -284,7 +365,7 @@ function dashboard() {
             this.sharesError = "";
 
             try {
-                var response = await fetch("/shares?num=100", {
+                var response = await fetch("/shares?num=" + (HASHRATE_WINDOW_INTERVALS + 1), {
                     headers: { Authorization: "Basic " + this.credentials },
                 });
 
