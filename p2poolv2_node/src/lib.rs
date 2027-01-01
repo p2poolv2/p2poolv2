@@ -260,7 +260,9 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     .await
     {
         match error {
-            preflight::PreflightError::ShutdownRequested => {
+            preflight::PreflightError::ShutdownRequested
+                if *exit_sender.borrow() == ShutdownReason::Signal =>
+            {
                 info!("Shutdown requested while waiting for Bitcoin node to sync, exiting.");
                 return Err(ExitCode::SUCCESS);
             }

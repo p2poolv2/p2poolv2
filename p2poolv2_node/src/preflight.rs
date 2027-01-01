@@ -9,6 +9,7 @@ use p2poolv2_lib::stratum::work::block_weight::{
 };
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::sleep;
 use tracing::warn;
 
 #[derive(Debug)]
@@ -104,10 +105,8 @@ fn warn_to_check_reserved_weight() {
 ///
 /// The RPC client is built once and reused across polls. The version is
 /// checked once, before waiting, so an unsupported bitcoind fails fast. Any
-/// error other than "still syncing" is returned right away. If a shutdown is signalled
-/// via `shutdown_rx` while waiting, this returns early with
-/// `PreflightError::ShutdownRequested` instead of sleeping out the full
-/// interval.
+/// error other than "still syncing" is returned right away. Shutdown
+/// interrupts both RPC requests and the interval between polls.
 pub async fn wait_for_bitcoin_node_ready(
     bitcoinrpc_config: &BitcoinRpcConfig,
     poll_interval: Duration,
@@ -120,23 +119,32 @@ pub async fn wait_for_bitcoin_node_ready(
     )
     .map_err(|e| PreflightError::Rpc(e.into()))?;
 
-    check_version(&bitcoind).await?;
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|reason| *reason != ShutdownReason::None) => {
+            Err(PreflightError::ShutdownRequested)
+        }
+        result = check_version_and_wait_for_sync(&bitcoind, poll_interval) => result,
+    }
+}
+
+/// Check the Core version once and poll only while it reports initial block download.
+async fn check_version_and_wait_for_sync(
+    bitcoind: &BitcoindRpcClient,
+    poll_interval: Duration,
+) -> Result<(), PreflightError> {
+    check_version(bitcoind).await?;
     warn_to_check_reserved_weight();
 
     loop {
-        match check_synced(&bitcoind).await {
+        match check_synced(bitcoind).await {
             Ok(()) => return Ok(()),
             Err(PreflightError::NotSynced) => {
                 warn!(
                     "Bitcoin node still syncing, checking again in {}s...",
                     poll_interval.as_secs()
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(poll_interval) => {},
-                    _ = shutdown_rx.changed() => {
-                        return Err(PreflightError::ShutdownRequested);
-                    }
-                }
+                sleep(poll_interval).await;
             }
             Err(e) => return Err(e),
         }
@@ -147,6 +155,7 @@ pub async fn wait_for_bitcoin_node_ready(
 mod tests {
     use super::*;
     use base64::Engine;
+    use tokio::time::timeout;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_partial_json, header, method, path},
@@ -233,6 +242,43 @@ mod tests {
             result.is_err(),
             "check_synced should return error when in IBD"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_an_in_flight_bitcoin_rpc() {
+        let (server, config) = setup_mock_bitcoin_rpc().await;
+        let request = Mock::given(body_partial_json(
+            serde_json::json!({"method": "getnetworkinfo"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::None);
+        let preflight = wait_for_bitcoin_node_ready(&config, Duration::from_secs(60), shutdown_rx);
+        let stop = async {
+            request.wait_until_satisfied().await;
+            shutdown_tx.send(ShutdownReason::Signal).unwrap();
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(preflight, stop)
+        })
+        .await
+        .expect("shutdown must not wait for a Bitcoin RPC reply");
+        assert!(matches!(result, Err(PreflightError::ShutdownRequested)));
+    }
+
+    #[tokio::test]
+    async fn preflight_skips_rpc_when_shutdown_was_already_requested() {
+        let (server, config) = setup_mock_bitcoin_rpc().await;
+        let (shutdown_tx, _) = watch::channel(ShutdownReason::Signal);
+
+        let result =
+            wait_for_bitcoin_node_ready(&config, Duration::from_secs(60), shutdown_tx.subscribe())
+                .await;
+        assert!(matches!(result, Err(PreflightError::ShutdownRequested)));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
