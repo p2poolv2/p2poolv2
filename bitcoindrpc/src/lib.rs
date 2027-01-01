@@ -10,7 +10,9 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, error};
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
+use tracing::{debug, error, warn};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
@@ -44,9 +46,9 @@ fn getblocktemplate_rules(network: bitcoin::Network) -> Vec<&'static str> {
 
 /// JSON-RPC 1.0 request structure (Bitcoin Core format)
 #[derive(Serialize)]
-struct JsonRpcRequest {
-    method: String,
-    params: Vec<serde_json::Value>,
+struct JsonRpcRequest<'a> {
+    method: &'a str,
+    params: &'a [Value],
     id: u64,
 }
 
@@ -76,6 +78,9 @@ struct JsonRpcErrorResponse {
 
 /// Bitcoin Core `RPC_INVALID_PARAMETER`.
 const RPC_INVALID_PARAMETER: i32 = -8;
+
+/// Bitcoin Core is still starting up.
+const RPC_IN_WARMUP: i32 = -28;
 
 #[derive(Deserialize, Clone)]
 #[allow(dead_code)]
@@ -118,6 +123,8 @@ fn error_from_failed_response(status_code: u16, body: String) -> BitcoindRpcErro
 /// Error type for the BitcoindRpcClient
 #[derive(Debug)]
 pub enum BitcoindRpcError {
+    BlockRejected(String),
+    TransportError { message: String },
     HttpError { status_code: u16, message: String },
     ParseError { message: String },
     RpcError { code: i32, message: String },
@@ -127,14 +134,26 @@ pub enum BitcoindRpcError {
 impl Error for BitcoindRpcError {
     fn description(&self) -> &str {
         match self {
+            BitcoindRpcError::TransportError { message } => message,
             BitcoindRpcError::HttpError { message, .. } => message,
             BitcoindRpcError::ParseError { message } => message,
             BitcoindRpcError::RpcError { message, .. } => message,
-            BitcoindRpcError::Other(msg) => msg,
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => msg,
         }
     }
 }
 impl BitcoindRpcError {
+    /// An interrupted request may have reached Core. Sending the same
+    /// block again is safe because Core can reply "duplicate".
+    pub fn can_retry_submission(&self) -> bool {
+        match self {
+            Self::TransportError { .. } => true,
+            Self::HttpError { status_code, .. } => matches!(status_code, 502..=504),
+            Self::RpcError { code, .. } => *code == RPC_IN_WARMUP,
+            Self::BlockRejected(_) | Self::ParseError { .. } | Self::Other(_) => false,
+        }
+    }
+
     /// True when bitcoind rejected the request parameters
     /// (`RPC_INVALID_PARAMETER`).
     ///
@@ -154,6 +173,7 @@ impl BitcoindRpcError {
 impl fmt::Display for BitcoindRpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BitcoindRpcError::TransportError { message } => write!(f, "{message}"),
             BitcoindRpcError::HttpError {
                 status_code,
                 message,
@@ -166,7 +186,9 @@ impl fmt::Display for BitcoindRpcError {
             BitcoindRpcError::RpcError { code, message } => {
                 write!(f, "RPC error {code}: {message}")
             }
-            BitcoindRpcError::Other(msg) => write!(f, "{msg}"),
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -217,16 +239,18 @@ impl BitcoindRpcClient {
         })
     }
 
+    /// Send one JSON-RPC request. Borrowing the parameters lets submitblock
+    /// reuse a large block across attempts without cloning its hex string.
     pub async fn request<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
-        params: Vec<serde_json::Value>,
+        params: impl AsRef<[Value]>,
     ) -> Result<T, BitcoindRpcError> {
         let id = self.request_id.fetch_add(1, Ordering::SeqCst);
 
         let request = JsonRpcRequest {
-            method: method.to_string(),
-            params,
+            method,
+            params: params.as_ref(),
             id,
         };
 
@@ -238,7 +262,12 @@ impl BitcoindRpcClient {
                     "HTTP request failed to bitcoin node: status={:?}, error={}",
                     status_code, e
                 );
-                return Err(BitcoindRpcError::Other(format!("HTTP request failed: {e}")));
+                let message = format!("HTTP request failed: {e}");
+                return Err(if e.is_builder() {
+                    BitcoindRpcError::Other(message)
+                } else {
+                    BitcoindRpcError::TransportError { message }
+                });
             }
         };
 
@@ -258,13 +287,16 @@ impl BitcoindRpcClient {
             return Err(error_from_failed_response(status_code, error_body));
         }
 
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| BitcoindRpcError::TransportError {
+                message: format!("Failed to read response: {error}"),
+            })?;
         let rpc_response: JsonRpcResponse<T> =
-            response
-                .json()
-                .await
-                .map_err(|e| BitcoindRpcError::ParseError {
-                    message: format!("Failed to parse response: {e}"),
-                })?;
+            serde_json::from_slice(&body).map_err(|error| BitcoindRpcError::ParseError {
+                message: format!("Failed to parse response: {error}"),
+            })?;
 
         // JSON-RPC 1.0: check error first, then return result
         if let Some(error) = rpc_response.error {
@@ -404,14 +436,26 @@ impl BitcoindRpcClient {
         }
     }
 
-    /// Submit a block and return Ok when bitcoind accepts it or already
-    /// holds it as valid.
+    /// Bound one attempt even if the connection stays open without a reply.
+    async fn submit_block_once(&self, params: &[Value]) -> Result<Value, BitcoindRpcError> {
+        const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+        timeout(ATTEMPT_TIMEOUT, self.request("submitblock", params))
+            .await
+            .map_err(|_| BitcoindRpcError::TransportError {
+                message: "Timed out waiting for submitblock".to_string(),
+            })?
+    }
+
+    /// Submit a block and return the verdict, including inconclusive replies.
+    ///
+    /// Retry transient failures twice with a short backoff. Allow ten
+    /// seconds per attempt. A rejection from bitcoind is final.
     ///
     /// Ok carries None when bitcoind returns null, or Some with the string
     /// bitcoind returned for "duplicate", "inconclusive" or
     /// "duplicate-inconclusive". Any other string, such as "high-hash" or
     /// "duplicate-invalid", is a rejection and is returned as
-    /// `BitcoindRpcError::Other` carrying that reason.
+    /// `BitcoindRpcError::BlockRejected` carrying that reason.
     pub async fn submit_block(
         &self,
         block: &bitcoin::Block,
@@ -420,13 +464,24 @@ impl BitcoindRpcClient {
         let block_hex = serialize_hex(block);
 
         // Prepare params for the RPC call
-        let params = vec![serde_json::Value::String(block_hex)];
+        let params = [Value::String(block_hex)];
 
         // Make the RPC request - submitblock returns null on success, or error string on failure
-        match self.request("submitblock", params).await? {
+        let mut result = self.submit_block_once(&params).await;
+        let mut delays_ms = [50, 150].into_iter();
+        while let Err(error) = &result
+            && error.can_retry_submission()
+            && let Some(delay_ms) = delays_ms.next()
+        {
+            warn!(delay_ms, "Retrying submitblock");
+            sleep(Duration::from_millis(delay_ms)).await;
+            result = self.submit_block_once(&params).await;
+        }
+
+        match result? {
             Value::Null => Ok(None),
             Value::String(reason) if is_accepted_submitblock_result(&reason) => Ok(Some(reason)),
-            Value::String(reason) => Err(BitcoindRpcError::Other(reason)),
+            Value::String(reason) => Err(BitcoindRpcError::BlockRejected(reason)),
             _ => Err(BitcoindRpcError::ParseError {
                 message: "Expected null or a string from submitblock".to_string(),
             }),
@@ -450,6 +505,9 @@ mod tests {
     use super::*;
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{CompactTarget, Network};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{advance, pause, resume};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
@@ -824,6 +882,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_submit_block_retries_the_same_block_while_core_warms_up() {
+        let mock_server = MockServer::start().await;
+        let block = genesis_block(Network::Regtest);
+        let block_hex = serialize_hex(&block);
+        Mock::given(body_json(serde_json::json!({
+            "method": "submitblock", "params": [block_hex], "id": 0
+        })))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "result": null, "error": {"code": -28, "message": "Loading block index"}, "id": 0
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+        Mock::given(body_json(serde_json::json!({
+            "method": "submitblock", "params": [block_hex], "id": 1
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "result": null, "error": null, "id": 1
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        assert_eq!(client.submit_block(&block).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_response_body_is_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = BitcoindRpcClient::new(&url, "p2pool", "p2pool").unwrap();
+        let interrupt_reply = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{")
+                .await
+                .unwrap();
+        };
+
+        let (response, ()) = tokio::join!(
+            client.request::<Value>("submitblock", vec![]),
+            interrupt_reply
+        );
+        assert!(response.unwrap_err().can_retry_submission());
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_stops_retrying_when_core_stays_unavailable() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("Work queue depth exceeded"))
+            .expect(3)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "HTTP error 503: Work queue depth exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_does_not_retry_a_decode_error() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "result": null, "error": {"code": -22, "message": "Block decode failed"}, "id": 0
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let error = client.submit_block(&block).await.unwrap_err();
+        assert_eq!(error.to_string(), "RPC error -22: Block decode failed");
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_retries_when_the_first_reply_never_arrives() {
+        let server = MockServer::start().await;
+        let first = Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate", "error": null, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BitcoindRpcClient::new(&server.uri(), "p2pool", "p2pool").unwrap();
+        let block = genesis_block(Network::Regtest);
+        let stall = async {
+            first.wait_until_satisfied().await;
+            pause();
+            advance(Duration::from_secs(11)).await;
+            resume();
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(client.submit_block(&block), stall)
+        })
+        .await
+        .expect("submission must not wait indefinitely for the first reply");
+        assert_eq!(result.unwrap().as_deref(), Some("duplicate"));
+    }
+
+    #[tokio::test]
     async fn test_submit_block_missing_result() {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -857,6 +1033,7 @@ mod tests {
         let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
         let block = genesis_block(Network::Regtest);
         let error = client.submit_block(&block).await.unwrap_err();
+        assert!(matches!(error, BitcoindRpcError::BlockRejected(_)));
         assert_eq!(error.to_string(), "high-hash");
     }
 
