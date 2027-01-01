@@ -246,14 +246,25 @@ impl<C: Send + Sync + 'static> RequestResponseHandler<C> {
         self.peer_handles.remove(peer_id);
         self.peer_block_knowledge.remove_peer(peer_id);
         // try_send, not an awaited send: this runs on the node's event loop, so
-        // it must not block. A full or closed fetcher channel is tolerable --
-        // its in-flight requests to the peer time out and are retried, and the
-        // PeersUpdated snapshot re-syncs the selector.
-        if let Err(send_error) = self
+        // it must not block. If the fetcher channel is full, finish the send on
+        // a task, so the peer still leaves the selector once there is room.
+        match self
             .block_fetcher_handle
             .try_send(BlockFetcherEvent::PeerRemoved(*peer_id))
         {
-            warn!("Failed to notify block fetcher of peer removal for {peer_id}: {send_error}");
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                let block_fetcher_handle = self.block_fetcher_handle.clone();
+                let peer_id = *peer_id;
+                tokio::spawn(async move {
+                    if block_fetcher_handle.send(event).await.is_err() {
+                        warn!("Block fetcher closed before peer removal for {peer_id}");
+                    }
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                warn!("Block fetcher closed, cannot notify peer removal for {peer_id}");
+            }
         }
     }
 
@@ -1026,5 +1037,35 @@ mod tests {
                 .peer_knows_block(&peer_id, &block_hash)
         );
         assert!(!handler.peer_handles.contains_key(&peer_id));
+    }
+
+    #[tokio::test]
+    async fn test_remove_peer_with_full_block_fetcher_channel() {
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let mut handler = build_test_handler(ChainStoreHandle::default(), swarm_tx);
+        let (block_fetcher_tx, mut block_fetcher_rx) = mpsc::channel(1);
+        block_fetcher_tx
+            .try_send(BlockFetcherEvent::BlockRequestCompleted(
+                BlockHash::all_zeros(),
+            ))
+            .unwrap();
+        handler.block_fetcher_handle = block_fetcher_tx;
+
+        let peer_id = PeerId::random();
+        handler.add_peer(peer_id);
+        handler.remove_peer(&peer_id);
+
+        assert!(matches!(
+            block_fetcher_rx.recv().await,
+            Some(BlockFetcherEvent::BlockRequestCompleted(_))
+        ));
+        let event =
+            tokio::time::timeout(std::time::Duration::from_secs(1), block_fetcher_rx.recv())
+                .await
+                .expect("PeerRemoved was not delivered");
+        match event {
+            Some(BlockFetcherEvent::PeerRemoved(removed)) => assert_eq!(removed, peer_id),
+            _ => panic!("expected PeerRemoved"),
+        }
     }
 }
