@@ -77,6 +77,8 @@ function dashboard() {
         chainInfo: null,
         chainError: "",
         shares: [],
+        // Identifies the latest shares request, so older replies are ignored.
+        sharesRequest: 0,
         sharesError: "",
         sharesPage: 0,
         sharesPerPage: 10,
@@ -281,6 +283,9 @@ function dashboard() {
         },
 
         async fetchShares() {
+            this.sharesRequest = this.sharesRequest + 1;
+            var request = this.sharesRequest;
+            var previousShares = new Set(this.shares);
             this.sharesError = "";
 
             try {
@@ -288,6 +293,7 @@ function dashboard() {
                     headers: { Authorization: "Basic " + this.credentials },
                 });
 
+                if (request !== this.sharesRequest) return;
                 if (!response.ok) {
                     this.sharesError =
                         "Failed to fetch shares: " + response.status;
@@ -295,8 +301,19 @@ function dashboard() {
                 }
 
                 var data = await response.json();
+                if (request !== this.sharesRequest) return;
+                if (this.shares.length > 0) {
+                    var snapshotHeight = data.shares[0]?.height ?? -1;
+                    var newerShares = this.shares.filter(
+                        (share) =>
+                            !previousShares.has(share) &&
+                            share.height > snapshotHeight,
+                    );
+                    data.shares = newerShares.concat(data.shares).slice(0, 1000);
+                }
                 this.shares = data.shares;
             } catch (err) {
+                if (request !== this.sharesRequest) return;
                 this.sharesError = "Connection failed: " + err.message;
             }
         },
@@ -414,6 +431,7 @@ function dashboard() {
             this.credentials = "";
             this.chainInfo = null;
             this.shares = [];
+            this.sharesRequest = this.sharesRequest + 1;
             this.sharesError = "";
             this.selectedShare = null;
             this.selectedUncle = null;
