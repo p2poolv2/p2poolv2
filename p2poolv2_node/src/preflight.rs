@@ -4,16 +4,19 @@
 
 use crate::signal::ShutdownReason;
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient, BitcoindRpcError};
+use p2poolv2_lib::config::Chain;
 use p2poolv2_lib::stratum::work::block_weight::{
     MINIMUM_BITCOIND_VERSION, RECOMMENDED_RESERVED_WEIGHT,
 };
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::sleep;
 use tracing::warn;
 
 #[derive(Debug)]
 pub enum PreflightError {
     NotSynced,
+    ChainMismatch { configured: Chain, reported: String },
     Rpc(Box<dyn std::error::Error + Send + Sync>),
     VersionUnavailable(BitcoindRpcError),
     UnsupportedVersion(u64),
@@ -24,6 +27,13 @@ impl std::fmt::Display for PreflightError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PreflightError::NotSynced => write!(f, "Bitcoin node still in initial block download"),
+            PreflightError::ChainMismatch {
+                configured,
+                reported,
+            } => write!(
+                f,
+                "Bitcoin chain mismatch: configured {configured}, bitcoind reports {reported:?}"
+            ),
             PreflightError::Rpc(e) => write!(f, "{e}"),
             PreflightError::VersionUnavailable(e) => write!(
                 f,
@@ -48,21 +58,32 @@ impl std::error::Error for PreflightError {
         match self {
             PreflightError::Rpc(e) => Some(e.as_ref()),
             PreflightError::VersionUnavailable(e) => Some(e),
-            PreflightError::NotSynced => None,
+            PreflightError::NotSynced | PreflightError::ChainMismatch { .. } => None,
             PreflightError::UnsupportedVersion(_) => None,
             PreflightError::ShutdownRequested => None,
         }
     }
 }
 
-async fn check_synced(bitcoind: &BitcoindRpcClient) -> Result<(), PreflightError> {
-    let is_in_ibd = bitcoind
+/// Check the exact chain even during sync. Testnet4 and testnet5 have
+/// the same address formats but different templates and share chains.
+async fn check_synced(
+    bitcoind: &BitcoindRpcClient,
+    configured: Chain,
+) -> Result<(), PreflightError> {
+    let info = bitcoind
         .getblockchaininfo()
         .await
-        .map_err(|e| PreflightError::Rpc(e.into()))?
-        .initial_block_download;
+        .map_err(|e| PreflightError::Rpc(e.into()))?;
 
-    if is_in_ibd {
+    if info.chain != configured.as_str() {
+        return Err(PreflightError::ChainMismatch {
+            configured,
+            reported: info.chain,
+        });
+    }
+
+    if info.initial_block_download {
         return Err(PreflightError::NotSynced);
     }
 
@@ -98,18 +119,17 @@ fn warn_to_check_reserved_weight() {
 }
 
 /// Checks that bitcoind is Bitcoin Core 29.0 or newer, warns the operator to
-/// set `blockreservedweight`, then waits for the Bitcoin node to finish
+/// set `blockreservedweight`, checks the chain and waits for Core to finish
 /// initial block download, checking periodically and logging progress,
 /// instead of failing immediately.
 ///
 /// The RPC client is built once and reused across polls. The version is
 /// checked once, before waiting, so an unsupported bitcoind fails fast. Any
-/// error other than "still syncing" is returned right away. If a shutdown is signalled
-/// via `shutdown_rx` while waiting, this returns early with
-/// `PreflightError::ShutdownRequested` instead of sleeping out the full
-/// interval.
+/// error other than "still syncing" is returned right away. Shutdown
+/// interrupts both RPC requests and the interval between polls.
 pub async fn wait_for_bitcoin_node_ready(
     bitcoinrpc_config: &BitcoinRpcConfig,
+    configured: Chain,
     poll_interval: Duration,
     mut shutdown_rx: watch::Receiver<ShutdownReason>,
 ) -> Result<(), PreflightError> {
@@ -120,23 +140,33 @@ pub async fn wait_for_bitcoin_node_ready(
     )
     .map_err(|e| PreflightError::Rpc(e.into()))?;
 
-    check_version(&bitcoind).await?;
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|reason| *reason != ShutdownReason::None) => {
+            Err(PreflightError::ShutdownRequested)
+        }
+        result = check_version_and_wait_for_sync(&bitcoind, configured, poll_interval) => result,
+    }
+}
+
+/// Poll during initial download only while Core is on the configured chain.
+async fn check_version_and_wait_for_sync(
+    bitcoind: &BitcoindRpcClient,
+    configured: Chain,
+    poll_interval: Duration,
+) -> Result<(), PreflightError> {
+    check_version(bitcoind).await?;
     warn_to_check_reserved_weight();
 
     loop {
-        match check_synced(&bitcoind).await {
+        match check_synced(bitcoind, configured).await {
             Ok(()) => return Ok(()),
             Err(PreflightError::NotSynced) => {
                 warn!(
                     "Bitcoin node still syncing, checking again in {}s...",
                     poll_interval.as_secs()
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(poll_interval) => {},
-                    _ = shutdown_rx.changed() => {
-                        return Err(PreflightError::ShutdownRequested);
-                    }
-                }
+                sleep(poll_interval).await;
             }
             Err(e) => return Err(e),
         }
@@ -147,6 +177,7 @@ pub async fn wait_for_bitcoin_node_ready(
 mod tests {
     use super::*;
     use base64::Engine;
+    use tokio::time::timeout;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_partial_json, header, method, path},
@@ -183,6 +214,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": false,
                 },
                 "error": null,
@@ -197,8 +229,33 @@ mod tests {
             &bitcoinrpc_config.password,
         )
         .unwrap();
-        let result = check_synced(&bitcoind).await;
+        let result = check_synced(&bitcoind, Chain::Regtest).await;
         assert!(result.is_ok(), "check_synced returned an error");
+    }
+
+    #[tokio::test]
+    async fn rejects_another_testnet_before_waiting_for_sync() {
+        let (server, config) = setup_mock_bitcoin_rpc().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "getblockchaininfo"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": {"chain": "testnet4", "initialblockdownload": true},
+                "error": null,
+                "id": 0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            BitcoindRpcClient::new(&config.url, &config.username, &config.password).unwrap();
+
+        let error = check_synced(&client, Chain::Testnet5).await.unwrap_err();
+        assert!(matches!(error, PreflightError::ChainMismatch {
+            configured: Chain::Testnet5,
+            reported,
+        } if reported == "testnet4"));
     }
 
     #[tokio::test]
@@ -214,6 +271,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": true,
                 },
                 "error": null,
@@ -228,11 +286,57 @@ mod tests {
             &bitcoinrpc_config.password,
         )
         .unwrap();
-        let result = check_synced(&bitcoind).await;
+        let result = check_synced(&bitcoind, Chain::Regtest).await;
         assert!(
             result.is_err(),
             "check_synced should return error when in IBD"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_an_in_flight_bitcoin_rpc() {
+        let (server, config) = setup_mock_bitcoin_rpc().await;
+        let request = Mock::given(body_partial_json(
+            serde_json::json!({"method": "getnetworkinfo"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::None);
+        let preflight = wait_for_bitcoin_node_ready(
+            &config,
+            Chain::Regtest,
+            Duration::from_secs(60),
+            shutdown_rx,
+        );
+        let stop = async {
+            request.wait_until_satisfied().await;
+            shutdown_tx.send(ShutdownReason::Signal).unwrap();
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(preflight, stop)
+        })
+        .await
+        .expect("shutdown must not wait for a Bitcoin RPC reply");
+        assert!(matches!(result, Err(PreflightError::ShutdownRequested)));
+    }
+
+    #[tokio::test]
+    async fn preflight_skips_rpc_when_shutdown_was_already_requested() {
+        let (server, config) = setup_mock_bitcoin_rpc().await;
+        let (shutdown_tx, _) = watch::channel(ShutdownReason::Signal);
+
+        let result = wait_for_bitcoin_node_ready(
+            &config,
+            Chain::Regtest,
+            Duration::from_secs(60),
+            shutdown_tx.subscribe(),
+        )
+        .await;
+        assert!(matches!(result, Err(PreflightError::ShutdownRequested)));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -266,6 +370,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": true,
                 },
                 "error": null,
@@ -286,6 +391,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": false,
                 },
                 "error": null,
@@ -296,9 +402,13 @@ mod tests {
             .await;
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::None);
-        let result =
-            wait_for_bitcoin_node_ready(&bitcoinrpc_config, Duration::from_millis(10), shutdown_rx)
-                .await;
+        let result = wait_for_bitcoin_node_ready(
+            &bitcoinrpc_config,
+            Chain::Regtest,
+            Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "wait_for_bitcoin_node_ready should eventually succeed once the node is synced"
@@ -338,6 +448,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": true,
                 },
                 "error": null,
@@ -347,9 +458,13 @@ mod tests {
             .await;
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::None);
-        let result =
-            wait_for_bitcoin_node_ready(&bitcoinrpc_config, Duration::from_secs(60), shutdown_rx)
-                .await;
+        let result = wait_for_bitcoin_node_ready(
+            &bitcoinrpc_config,
+            Chain::Regtest,
+            Duration::from_secs(60),
+            shutdown_rx,
+        )
+        .await;
 
         let Err(error) = result else {
             panic!("wait_for_bitcoin_node_ready should fail when bitcoind is older than 29.0");
@@ -378,9 +493,13 @@ mod tests {
             .await;
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::None);
-        let result =
-            wait_for_bitcoin_node_ready(&bitcoinrpc_config, Duration::from_secs(60), shutdown_rx)
-                .await;
+        let result = wait_for_bitcoin_node_ready(
+            &bitcoinrpc_config,
+            Chain::Regtest,
+            Duration::from_secs(60),
+            shutdown_rx,
+        )
+        .await;
 
         let Err(error) = result else {
             panic!("wait_for_bitcoin_node_ready should fail when getnetworkinfo is forbidden");

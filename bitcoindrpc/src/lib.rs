@@ -173,6 +173,8 @@ impl fmt::Display for BitcoindRpcError {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct GetBlockchainInfo {
+    /// Chain identifier returned by Core, including the testnet generation.
+    pub chain: String,
     #[serde(rename = "initialblockdownload")]
     pub initial_block_download: bool,
 }
@@ -583,6 +585,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "result": {
+                    "chain": "regtest",
                     "initialblockdownload": true,
                 },
                 "error": null,
@@ -597,6 +600,7 @@ mod tests {
         assert_eq!(
             info,
             GetBlockchainInfo {
+                chain: "regtest".to_owned(),
                 initial_block_download: true,
             }
         );
