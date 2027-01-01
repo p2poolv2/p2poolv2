@@ -74,7 +74,8 @@ impl SimNode {
         let (write_tx, write_rx) = write_channel();
         let store_writer = StoreWriter::new(store.clone(), write_rx);
         tokio::task::spawn_blocking(move || store_writer.run());
-        let chain_store_handle = ChainStoreHandle::new(StoreHandle::new(store, write_tx), network);
+        let chain_store_handle =
+            ChainStoreHandle::new(StoreHandle::new(store, write_tx), config.stratum.chain);
         let genesis = ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap();
         chain_store_handle
             .init_or_setup_genesis(genesis)

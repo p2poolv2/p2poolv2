@@ -10,7 +10,7 @@
 
 use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_INTERVAL;
 use crate::accounting::payout::simple_pplns::SimplePplnsShare;
-use crate::config::PoolMode;
+use crate::config::{Chain, PoolMode};
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::{BlockValidSearch, MAX_UNCLES_DEPTH, ShareDag, UncleInfo};
@@ -70,15 +70,15 @@ pub struct MiningBase {
 #[derive(Clone)]
 pub struct ChainStoreHandle {
     store_handle: StoreHandle,
-    network: bitcoin::Network,
+    chain: Chain,
 }
 
 impl ChainStoreHandle {
     /// Create a new chain store handle.
-    pub fn new(store_handle: StoreHandle, network: bitcoin::Network) -> Self {
+    pub fn new(store_handle: StoreHandle, chain: Chain) -> Self {
         Self {
             store_handle,
-            network,
+            chain,
         }
     }
 
@@ -163,9 +163,15 @@ impl ChainStoreHandle {
         &self.store_handle
     }
 
-    /// Get the network type.
+    /// Get the bitcoin chain the node mines on.
+    pub fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// Get the rust-bitcoin network whose address formats the chain uses.
+    /// Testnet5 returns testnet4, so use `chain` to name the chain.
     pub fn network(&self) -> bitcoin::Network {
-        self.network
+        self.chain.bitcoin_network()
     }
 
     // ========================================================================
@@ -1112,7 +1118,7 @@ impl ChainStoreHandle {
     pub async fn promote_block(&self, header: ShareHeader) -> Result<Option<u32>, StoreError> {
         let blockhash = header.block_hash();
         let uncle_count = header.uncles.len();
-        let difficulty = header.get_difficulty(self.network);
+        let difficulty = header.get_difficulty(self.network());
         self.organise_header(header).await?;
         let height = self.organise_block().await?;
         let log_height = height.map(|h| h as i64).unwrap_or(-1);
@@ -1171,6 +1177,7 @@ mockall::mock! {
         pub fn has_status(&self, hash: &BlockHash, status: Status) -> bool;
         pub fn is_block_confirmed(&self, hash: &BlockHash) -> bool;
         pub fn get_blockhashes_for_height(&self, height: u32) -> Vec<BlockHash>;
+        pub fn chain(&self) -> Chain;
         pub fn network(&self) -> bitcoin::Network;
         pub fn get_all_prevouts(&self, transaction: &bitcoin::Transaction) -> Result<Vec<(usize, bitcoin::TxOut)>, StoreError>;
         pub fn check_prevouts(&self, outpoints: &[bitcoin::OutPoint], spending_height: u32, min_coinbase_root_height: u32, coinbase_maturity: usize) -> Result<PrevoutCheck, StoreError>;
@@ -1245,7 +1252,8 @@ mockall::mock! {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::PoolMode;
+    use crate::config::{Chain, PoolMode};
+    use crate::shares::chain::chain_store_handle::ChainStoreHandle;
     use crate::store::Store;
     use crate::store::script_history::{ScriptHistoryEntry, ScriptHistoryPage, script_hash};
     use crate::store::writer::StoreError;
@@ -1381,6 +1389,17 @@ mod tests {
     async fn test_chain_store_handle_creation() {
         let (chain_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
         assert_eq!(chain_handle.network(), bitcoin::Network::Signet);
+    }
+
+    /// Testnet5 keeps its own name while using testnet4 address formats.
+    #[tokio::test]
+    async fn test_testnet5_handle_keeps_chain_and_uses_testnet4_network() {
+        let (signet_handle, _temp_dir) = setup_test_chain_store_handle(false).await;
+        let chain_handle =
+            ChainStoreHandle::new(signet_handle.store_handle().clone(), Chain::Testnet5);
+
+        assert_eq!(chain_handle.chain(), Chain::Testnet5);
+        assert_eq!(chain_handle.network(), bitcoin::Network::Testnet4);
     }
 
     #[tokio::test]

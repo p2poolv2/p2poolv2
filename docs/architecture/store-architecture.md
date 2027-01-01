@@ -112,7 +112,7 @@ Wraps `StoreHandle` with chain-level logic.
 #[derive(Clone)]
 pub struct ChainStoreHandle {
     store_handle: StoreHandle,
-    network: bitcoin::Network,
+    chain: Chain,
 }
 
 impl ChainStoreHandle {
@@ -168,10 +168,10 @@ tokio::task::spawn_blocking(move || store_writer.run());
 
 // 4. Create handles
 let store_handle = StoreHandle::new(store, write_tx);
-let chain_store_handle = ChainStoreHandle::new(store_handle, network);
+let chain_store_handle = ChainStoreHandle::new(store_handle, chain);
 
 // 5. Initialise genesis
-let genesis = ShareBlock::build_genesis_for_network(network);
+let genesis = ShareBlock::build_genesis_for_network(chain)?;
 chain_store_handle.init_or_setup_genesis(genesis).await?;
 ```
 

@@ -4,6 +4,8 @@
 
 // Imports for setup_test_chain_store_handle (available with test-utils feature)
 #[cfg(any(test, feature = "test-utils"))]
+use crate::config::Chain;
+#[cfg(any(test, feature = "test-utils"))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::store::Store;
@@ -188,7 +190,7 @@ pub async fn setup_test_chain_store_handle(start_writer: bool) -> (ChainStoreHan
     }
 
     let store_handle = StoreHandle::new(store, write_tx);
-    let chain_handle = ChainStoreHandle::new(store_handle, bitcoin::Network::Signet);
+    let chain_handle = ChainStoreHandle::new(store_handle, Chain::Signet);
     (chain_handle, temp_dir)
 }
 
