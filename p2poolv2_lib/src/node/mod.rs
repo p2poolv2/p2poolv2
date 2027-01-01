@@ -817,11 +817,12 @@ mod tests {
     use crate::test_utils::free_dual_stack_port;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
+    use libp2p::connection_limits::Exceeded;
     use libp2p::core::transport::timeout::TransportTimeoutError;
     use libp2p::core::transport::{DialOpts as TransportDialOpts, ListenerId, PortUse, Transport};
     use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
-    use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
+    use libp2p::swarm::{ConnectionError, ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
     use libp2p::tcp::Config as TcpConfig;
     use libp2p::tcp::tokio::Transport as TcpTransport;
     use libp2p::{Multiaddr, PeerId, TransportError};
@@ -1062,6 +1063,45 @@ mod tests {
         let node = build_test_node(config);
 
         assert!(node.dns_seeds.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refused_inbound_connection_is_not_available_for_requests() {
+        let mut config = build_test_config("", None);
+        config.network.max_established_incoming = 0;
+        let mut node = build_test_node(config);
+        let behaviour = node.swarm.behaviour_mut();
+        let peer_id = PeerId::random();
+
+        let result = behaviour.handle_established_inbound_connection(
+            ConnectionId::new_unchecked(1),
+            peer_id,
+            &"/memory/1".parse().unwrap(),
+            &"/memory/2".parse().unwrap(),
+        );
+
+        assert!(result.is_err_and(|error| error.downcast_ref::<Exceeded>().is_some()));
+        assert!(!behaviour.request_response.is_connected(&peer_id));
+    }
+
+    #[tokio::test]
+    async fn test_refused_outbound_connection_is_not_available_for_requests() {
+        let mut config = build_test_config("", None);
+        config.network.max_established_per_peer = 0;
+        let mut node = build_test_node(config);
+        let behaviour = node.swarm.behaviour_mut();
+        let peer_id = PeerId::random();
+
+        let result = behaviour.handle_established_outbound_connection(
+            ConnectionId::new_unchecked(1),
+            peer_id,
+            &"/memory/2".parse().unwrap(),
+            Endpoint::Dialer,
+            PortUse::New,
+        );
+
+        assert!(result.is_err_and(|error| error.downcast_ref::<Exceeded>().is_some()));
+        assert!(!behaviour.request_response.is_connected(&peer_id));
     }
 
     /// A node that does not listen still dials its configured peers.
