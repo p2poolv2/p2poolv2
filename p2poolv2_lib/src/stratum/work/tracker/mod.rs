@@ -141,18 +141,19 @@ impl JobTracker {
             .unwrap_or_default()
             .as_secs();
 
-        let before_count = self.job_details.len();
+        let mut removed = 0;
 
         self.job_details.retain(|job_id, details| {
             let keep = current_time.saturating_sub(details.generation_timestamp) < max_age_secs;
             if !keep {
                 // Also remove shares for this job
                 self.job_shares.remove(job_id);
+                removed += 1;
             }
             keep
         });
 
-        before_count - self.job_details.len()
+        removed
     }
 
     /// Add a share to shares tracker for duplicate detection.
