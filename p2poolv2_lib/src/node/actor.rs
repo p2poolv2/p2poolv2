@@ -583,7 +583,8 @@ impl NodeActor {
                         break reason;
                     }
                 }
-                _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers() => {
+                _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers()
+                    || self.node.outbound_refill.is_some() => {
                     self.node.attempt_reconnections();
                 }
                 _ = sync_retry_interval.tick(), if !self.chain_store_handle.is_current() => {

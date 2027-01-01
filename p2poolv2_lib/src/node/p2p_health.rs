@@ -21,6 +21,8 @@ use std::fmt::Write;
 pub struct P2pHealth {
     /// Peers with at least one open connection.
     pub connected_peers: u64,
+    /// Peers with at least one open outbound connection.
+    pub outbound_peers: u64,
     /// Connections accepted since start.
     pub connections_total: u64,
     /// Ping failures reported by libp2p since start.
@@ -40,12 +42,18 @@ pub struct P2pHealth {
 impl P2pHealth {
     /// Render as Prometheus exposition text.
     pub fn exposition(&self) -> String {
-        let series: [(&str, &str, &str, u64); 8] = [
+        let series: [(&str, &str, &str, u64); 9] = [
             (
                 "p2p_connected_peers",
                 "gauge",
                 "Peers with at least one open connection",
                 self.connected_peers,
+            ),
+            (
+                "p2p_outbound_peers",
+                "gauge",
+                "Peers with at least one open outbound connection",
+                self.outbound_peers,
             ),
             (
                 "p2p_connections_total",
@@ -109,6 +117,7 @@ mod tests {
     fn test_exposition_renders_each_series_with_type_and_value() {
         let health = P2pHealth {
             connected_peers: 2,
+            outbound_peers: 1,
             connections_total: 5,
             ping_failures_total: 7,
             connections_closed_unresponsive_total: 1,
@@ -121,6 +130,7 @@ mod tests {
         let exposition = health.exposition();
 
         assert!(exposition.contains("# TYPE p2p_connected_peers gauge\np2p_connected_peers 2\n"));
+        assert!(exposition.contains("# TYPE p2p_outbound_peers gauge\np2p_outbound_peers 1\n"));
         assert!(exposition.contains(
             "# TYPE p2p_connections_closed_unresponsive_total counter\np2p_connections_closed_unresponsive_total 1\n"
         ));

@@ -126,7 +126,8 @@ fn has_dns_component(address: &Multiaddr) -> bool {
     })
 }
 
-fn without_p2p_suffix(mut address: Multiaddr) -> Multiaddr {
+/// Compare endpoints regardless of a trailing peer ID attached by Kademlia.
+pub(super) fn without_p2p_suffix(mut address: Multiaddr) -> Multiaddr {
     if matches!(address.iter().last(), Some(Protocol::P2p(_))) {
         address.pop();
     }
