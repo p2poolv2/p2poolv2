@@ -241,21 +241,23 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
     let meets_session_difficulty =
         stratum_context.ignore_difficulty || hash_meets_session_difficulty;
 
-    if meets_session_difficulty {
+    let new_difficulty = if meets_session_difficulty {
         let _ = stratum_context
             .metrics
             .record_share_accepted(stratum_share, truediff as u64)
             .await;
+        let (new_difficulty, _is_first_share) =
+            session.difficulty_adjuster.record_share_submission(
+                truediff,
+                job_id,
+                session.suggested_difficulty,
+                SystemTime::now(),
+            );
+        new_difficulty
     } else {
         let _ = stratum_context.metrics.record_share_rejected().await;
-    }
-
-    let (new_difficulty, _is_first_share) = session.difficulty_adjuster.record_share_submission(
-        truediff,
-        job_id,
-        session.suggested_difficulty,
-        SystemTime::now(),
-    );
+        None
+    };
 
     let mut response = vec![Message::Response(Response::new_ok(
         message.id,
@@ -821,6 +823,7 @@ mod handle_submit_tests {
 
         assert_eq!(metrics_handle.get_metrics().await.accepted_total, 0);
         assert_eq!(metrics_handle.get_metrics().await.rejected_total, 1);
+        assert_eq!(session.difficulty_adjuster.first_share_timestamp, None);
     }
 
     #[tokio::test]
