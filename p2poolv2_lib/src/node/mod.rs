@@ -186,7 +186,8 @@ struct Node {
     monitoring_event_sender: MonitoringEventSender,
     peer_reconnector: peer_reconnector::PeerReconnector,
     connection_tracker: ConnectionTracker,
-    /// Whether an external address has been confirmed and advertised
+    /// Whether the external address is settled: confirmed and advertised, or
+    /// advertising is disabled
     external_address_confirmed: bool,
     /// Cached TCP port of a listener other hosts may reach. None for a
     /// loopback listener.
@@ -276,25 +277,30 @@ impl Node {
 
         let listen_port = address_filter::extract_listen_port(&config.network.listen_address);
 
-        let external_address_confirmed =
-            if let Some(ref external_addr_str) = config.network.external_address {
-                match external_addr_str.parse::<Multiaddr>() {
-                    Ok(external_addr) => {
-                        info!("Using configured external address: {}", external_addr);
-                        swarm.add_external_address(external_addr);
-                        true
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Invalid external_address '{}' in config: {}",
-                            external_addr_str, error
-                        );
-                        false
-                    }
+        let external_address_confirmed = if config.network.disable_advertise {
+            info!("Not advertising an address to peers");
+            if config.network.external_address.is_some() {
+                warn!("Ignoring external_address because disable_advertise is true");
+            }
+            true
+        } else if let Some(ref external_addr_str) = config.network.external_address {
+            match external_addr_str.parse::<Multiaddr>() {
+                Ok(external_addr) => {
+                    info!("Using configured external address: {}", external_addr);
+                    swarm.add_external_address(external_addr);
+                    true
                 }
-            } else {
-                false
-            };
+                Err(error) => {
+                    warn!(
+                        "Invalid external_address '{}' in config: {}",
+                        external_addr_str, error
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
         if !config.network.listen_address.is_empty() {
             match config.network.listen_address.parse() {
@@ -852,6 +858,7 @@ mod tests {
             dial_timeout_secs: 2,
             blocked_ips: vec![],
             external_address: None,
+            disable_advertise: false,
             dns_seed: false,
         };
         network_config.dial_peers = vec![unreachable_peer];
@@ -973,6 +980,7 @@ mod tests {
                 dial_timeout_secs: 2,
                 blocked_ips: vec![],
                 external_address,
+                disable_advertise: false,
                 dns_seed: false,
             },
             bitcoinrpc: BitcoinRpcConfig {
@@ -1247,6 +1255,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalid_config_external_address_leaves_unconfirmed() {
+        let config = build_test_config("/ip4/127.0.0.1/tcp/0", Some("not-a-multiaddr".to_string()));
+        let node = build_test_node(config);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
+        assert!(!node.external_address_confirmed);
+    }
+
+    #[tokio::test]
     async fn test_try_confirm_from_routable_observation() {
         let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
         let mut node = build_test_node(config);
@@ -1302,6 +1319,27 @@ mod tests {
             !external_addrs.contains(&should_not_exist),
             "Second observation should not override confirmed address"
         );
+    }
+
+    #[tokio::test]
+    async fn test_disable_advertise_ignores_every_address_source() {
+        let mut config = build_test_config(
+            "/ip4/127.0.0.1/tcp/0",
+            Some("/ip4/203.0.113.5/tcp/7004".to_string()),
+        );
+        config.network.disable_advertise = true;
+        let mut node = build_test_node(config);
+        node.listen_port = Some(7004);
+
+        let event = SwarmEvent::NewListenAddr {
+            listener_id: ListenerId::next(),
+            address: "/ip4/93.184.216.34/tcp/7004".parse().unwrap(),
+        };
+        node.handle_swarm_event(event).unwrap();
+        let observed: Multiaddr = "/ip4/93.184.216.34/tcp/54321".parse().unwrap();
+        node.try_confirm_external_address(&observed);
+
+        assert_eq!(node.swarm.external_addresses().count(), 0);
     }
 
     #[tokio::test]

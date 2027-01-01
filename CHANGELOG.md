@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `network.disable_advertise`. Set it to true and the node stops telling
+  peers an address to reach it at. Peers it connects to still see its IP.
+
 ## [v0.21.0] - 2026-12-21
 
 The release has no store migration and no share chain consensus
