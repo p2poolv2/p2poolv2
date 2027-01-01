@@ -24,6 +24,7 @@ use crate::stratum::tls::{
     CERTIFICATE_RELOAD_INTERVAL, StratumTlsConfig, TLS_HANDSHAKE_TIMEOUT, build_tls_acceptor,
     complete_handshake, spawn_certificate_reloader,
 };
+use crate::stratum::work::error::WorkError;
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
 use crate::stratum::work::tracker::JobTracker;
 use crate::utils::tcp_listener::TcpListenerSet;
@@ -743,6 +744,31 @@ where
     result
 }
 
+/// Build the notify of a prepared template for one session.
+fn build_session_notify<D: DifficultyAdjusterTrait>(
+    prepared: &PreparedNotifyParams,
+    session: &Session<D>,
+    ctx: &StratumContext,
+) -> Result<String, WorkError> {
+    // In Hydrapool mode pass None as commitment address as we don't
+    // need it.
+    let is_hydrapool = ctx.mode == PoolMode::Hydrapool;
+    let (commitment_address, share_address) = if is_hydrapool {
+        (None, None)
+    } else {
+        (
+            session.parsed_address.as_ref(),
+            session.miner_address.as_ref(),
+        )
+    };
+    build_notify_from_prepared(
+        prepared,
+        commitment_address,
+        share_address,
+        &ctx.tracker_handle,
+    )
+}
+
 /// Serves one session until its connection ends. Reads lines from the
 /// connection, processes them, and sends responses back to the client.
 ///
@@ -781,10 +807,6 @@ where
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     monitor.tick().await;
 
-    // In Hydrapool mode pass None as commitment address as we don't
-    // need it.
-    let is_hydrapool = ctx.mode == PoolMode::Hydrapool;
-
     // Process each line as it arrives
     loop {
         // After authorization, send the first notify from the current template
@@ -793,20 +815,7 @@ where
             // Clone inside a block to ensure the watch Ref guard is dropped before await
             let prepared_template = { template_rx.borrow_and_update().clone() };
             if let Some(prepared) = prepared_template {
-                let (commitment_address, share_address) = if is_hydrapool {
-                    (None, None)
-                } else {
-                    (
-                        session.parsed_address.as_ref(),
-                        session.miner_address.as_ref(),
-                    )
-                };
-                match build_notify_from_prepared(
-                    &prepared,
-                    commitment_address,
-                    share_address,
-                    &ctx.tracker_handle,
-                ) {
+                match build_session_notify(&prepared, session, ctx) {
                     Ok(notify_json) => {
                         debug!("Tx {addr} first notify after authorize {notify_json:?}");
                         if let Err(e) = write_line(&mut writer, &notify_json).await {
@@ -846,12 +855,7 @@ where
                 if session.username.is_none() {
                     // Not yet authorized, skip building notify
                 } else if let Some(prepared) = prepared_template {
-                    let (commitment_address, share_address) = if is_hydrapool {
-                        (None, None)
-                    } else {
-                        (session.parsed_address.as_ref(), session.miner_address.as_ref())
-                    };
-                    match build_notify_from_prepared(&prepared, commitment_address, share_address, &ctx.tracker_handle) {
+                    match build_session_notify(&prepared, session, ctx) {
                         Ok(notify_json) => {
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = write_line(&mut writer, &notify_json).await {
