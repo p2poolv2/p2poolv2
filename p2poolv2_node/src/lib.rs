@@ -11,6 +11,7 @@
 
 pub mod background_tasks;
 pub mod preflight;
+mod progress;
 pub mod signal;
 
 use p2poolv2_api::start_api_server;
@@ -18,7 +19,7 @@ use p2poolv2_electrum::start_electrum_server;
 use p2poolv2_lib::accounting::payout::build_payout_for_mode;
 use p2poolv2_lib::accounting::payout::simple_pplns::share_worker::PplnsShareWorker;
 use p2poolv2_lib::accounting::stats::metrics;
-use p2poolv2_lib::config::Config;
+use p2poolv2_lib::config::{Config, PoolMode};
 use p2poolv2_lib::forks::build_fork_schedule;
 use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
 use p2poolv2_lib::node::actor::NodeHandle;
@@ -378,6 +379,14 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let exit_sender_stratum = exit_sender.clone();
     let exit_receiver_stratum = exit_sender.subscribe();
     let configured_miner_address = stratum_config.miner_address();
+    let (admission, readiness) = if stratum_config.require_share_chain_progress
+        && stratum_config.mode == PoolMode::P2poolv2
+    {
+        let (sender, receiver) = watch::channel(false);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     let stratum_tls_config = match (
         stratum_config.tls_port,
         stratum_config.tls_cert_path.as_deref(),
@@ -425,6 +434,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             .build()
             .await
             .unwrap();
+        stratum_server.set_admission(readiness);
         info!("Starting Stratum server...");
         let result = stratum_server
             .start(
@@ -464,6 +474,13 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     };
 
+    if let Some(sender) = admission {
+        tokio::spawn(progress::monitor(
+            sender,
+            node_handle.clone(),
+            chain_store_handle.clone(),
+        ));
+    }
     info!("Node started");
 
     let api_shutdown_tx = match start_api_server(

@@ -59,6 +59,7 @@ pub struct StratumServer {
     pub version_mask: i32,
     pub max_connections: Option<u32>,
     pub wait_for_chain_sync: bool,
+    admission: Option<watch::Receiver<bool>>,
     pub mode: PoolMode,
     /// Pool wide share chain address from `[stratum] miner_address`, if set.
     pub miner_address: Option<P2PoolAddress>,
@@ -223,6 +224,7 @@ impl StratumServerBuilder {
             pplns_shares_tx: self.pplns_shares_tx.ok_or("pplns_shares_tx is required")?,
             max_connections: self.max_connections.unwrap_or(None),
             wait_for_chain_sync: self.wait_for_chain_sync.unwrap_or(true),
+            admission: None,
             mode: self.mode.unwrap_or_default(),
             miner_address: self.miner_address,
             tls: self.tls,
@@ -268,8 +270,27 @@ async fn wait_for_chain_sync(
     }
 }
 
+/// A closed monitor pauses mining until restart. An absent monitor is disabled.
+async fn admission_change(admission: &mut Option<watch::Receiver<bool>>) -> bool {
+    let Some(receiver) = admission else {
+        return pending().await;
+    };
+    if receiver.changed().await.is_err() {
+        *admission = None;
+        return false;
+    }
+    *receiver.borrow_and_update()
+}
+
 impl StratumServer {
+    /// Gate plain and TLS admissions with a node-wide readiness signal.
+    pub fn set_admission(&mut self, admission: Option<watch::Receiver<bool>>) {
+        self.admission = admission;
+    }
+
     /// Start the Stratum server, accepting connections and spawning handlers.
+    /// On loss of readiness, close existing sessions and reject new connections
+    /// until the node reports fresh work again.
     pub async fn start(
         &mut self,
         ready_tx: Option<oneshot::Sender<()>>,
@@ -338,6 +359,10 @@ impl StratumServer {
 
         let (tls_ready_tx, mut tls_ready_rx) = mpsc::channel(TLS_READY_CHANNEL_CAPACITY);
 
+        let mut accepting = self
+            .admission
+            .as_mut()
+            .is_none_or(|receiver| receiver.has_changed().is_ok() && *receiver.borrow_and_update());
         if let Some(ready_tx) = ready_tx {
             info!(
                 "Stratum server is ready to accept connections on {}",
@@ -351,8 +376,15 @@ impl StratumServer {
                     info!("Shutdown signal received");
                     break;
                 }
+                ready = admission_change(&mut self.admission) => {
+                    accepting = ready;
+                    if !accepting {
+                        self.connections_handle.disconnect_all().await;
+                    }
+                }
                 connection = listener.accept() => {
                     match connection {
+                        Ok(_) if !accepting => {}
                         Ok((stream, addr)) => {
                             match connection_semaphore.clone().try_acquire_owned() {
                                 Ok(permit) => {
@@ -379,6 +411,7 @@ impl StratumServer {
                 }
                 tls_connection = accept_tls_connection(&mut tls_listener) => {
                     match tls_connection {
+                        Ok(_) if !accepting => {}
                         Ok((stream, client_address, tls_acceptor)) => {
                             match connection_semaphore.clone().try_acquire_owned() {
                                 Ok(permit) => {
@@ -402,6 +435,9 @@ impl StratumServer {
                     }
                 }
                 Some(ready) = tls_ready_rx.recv() => {
+                    if !accepting {
+                        continue;
+                    }
                     let TlsReadyConnection { stream, client_address, permit } = ready;
                     let (reader, writer) = split(stream);
                     spawn_connection_handler(
@@ -1026,6 +1062,17 @@ mod stratum_server_tests {
     use tokio_rustls::rustls::crypto::aws_lc_rs;
     use tokio_rustls::rustls::pki_types::ServerName;
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    #[tokio::test]
+    async fn admission_pauses_if_the_monitor_exits() {
+        let (sender, receiver) = watch::channel(false);
+        let mut admission = Some(receiver);
+        sender.send(true).unwrap();
+        assert!(admission_change(&mut admission).await);
+        drop(sender);
+        assert!(!admission_change(&mut admission).await);
+        assert!(admission.is_none());
+    }
 
     #[tokio::test]
     async fn test_create_and_start_server() {
